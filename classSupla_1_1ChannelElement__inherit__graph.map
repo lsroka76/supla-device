@@ -16,18 +16,18 @@
 <area shape="poly" id="edge23_Node000001_Node000028" title=" " alt="" coords="580,512,634,505,634,511,581,518"/>
 <area shape="rect" id="Node000030" href="$classSupla_1_1Sensor_1_1GeneralPurposeChannelBase.html" title="Base class for General Purpose Measurement (GPM/KPOP) and General Purpose Meter (GPM/KLOP)" alt="" coords="613,535,814,575"/>
 <area shape="poly" id="edge25_Node000001_Node000030" title=" " alt="" coords="581,536,613,540,613,545,580,541"/>
-<area shape="rect" id="Node000037" href="$classSupla_1_1Sensor_1_1Pressure.html" title=" " alt="" coords="634,600,793,625"/>
-<area shape="poly" id="edge28_Node000001_Node000037" title=" " alt="" coords="528,545,614,585,653,596,651,602,612,589,526,550"/>
-<area shape="rect" id="Node000038" href="$classSupla_1_1Sensor_1_1Rain.html" title=" " alt="" coords="647,649,780,674"/>
-<area shape="poly" id="edge29_Node000001_Node000038" title=" " alt="" coords="512,550,556,594,584,616,615,635,647,648,645,653,612,640,581,621,553,598,508,553"/>
-<area shape="rect" id="Node000039" href="$classSupla_1_1Sensor_1_1ThermHygroMeter.html" title=" " alt="" coords="624,827,803,867"/>
-<area shape="poly" id="edge30_Node000001_Node000039" title=" " alt="" coords="510,551,700,825,695,828,505,554"/>
-<area shape="rect" id="Node000066" href="$classSupla_1_1Sensor_1_1VirtualImpulseCounter.html" title=" " alt="" coords="618,1179,809,1219"/>
-<area shape="poly" id="edge42_Node000001_Node000066" title=" " alt="" coords="501,554,708,1177,703,1179,496,556"/>
-<area shape="rect" id="Node000070" href="$classSupla_1_1Sensor_1_1Weight.html" title=" " alt="" coords="640,1244,787,1269"/>
-<area shape="poly" id="edge46_Node000001_Node000070" title=" " alt="" coords="493,555,501,697,521,900,537,1004,558,1099,584,1177,599,1207,615,1229,641,1246,638,1250,611,1233,594,1209,579,1179,553,1100,532,1005,516,900,496,697,488,556"/>
-<area shape="rect" id="Node000072" href="$classSupla_1_1Sensor_1_1Wind.html" title=" " alt="" coords="645,1293,782,1318"/>
-<area shape="poly" id="edge48_Node000001_Node000072" title=" " alt="" coords="493,555,499,706,518,924,534,1036,555,1139,582,1223,598,1256,615,1280,629,1291,646,1298,644,1303,626,1295,611,1284,593,1258,577,1225,549,1141,528,1037,513,925,494,706,487,556"/>
+<area shape="rect" id="Node000036" href="$classSupla_1_1Sensor_1_1Pressure.html" title=" " alt="" coords="634,600,793,625"/>
+<area shape="poly" id="edge28_Node000001_Node000036" title=" " alt="" coords="528,545,614,585,653,596,651,602,612,589,526,550"/>
+<area shape="rect" id="Node000037" href="$classSupla_1_1Sensor_1_1Rain.html" title=" " alt="" coords="647,649,780,674"/>
+<area shape="poly" id="edge29_Node000001_Node000037" title=" " alt="" coords="512,550,556,594,584,616,615,635,647,648,645,653,612,640,581,621,553,598,508,553"/>
+<area shape="rect" id="Node000038" href="$classSupla_1_1Sensor_1_1ThermHygroMeter.html" title=" " alt="" coords="624,827,803,867"/>
+<area shape="poly" id="edge30_Node000001_Node000038" title=" " alt="" coords="510,551,700,825,695,828,505,554"/>
+<area shape="rect" id="Node000065" href="$classSupla_1_1Sensor_1_1VirtualImpulseCounter.html" title=" " alt="" coords="618,1179,809,1219"/>
+<area shape="poly" id="edge42_Node000001_Node000065" title=" " alt="" coords="501,554,708,1177,703,1179,496,556"/>
+<area shape="rect" id="Node000069" href="$classSupla_1_1Sensor_1_1Weight.html" title=" " alt="" coords="640,1244,787,1269"/>
+<area shape="poly" id="edge46_Node000001_Node000069" title=" " alt="" coords="493,555,501,697,521,900,537,1004,558,1099,584,1177,599,1207,615,1229,641,1246,638,1250,611,1233,594,1209,579,1179,553,1100,532,1005,516,900,496,697,488,556"/>
+<area shape="rect" id="Node000071" href="$classSupla_1_1Sensor_1_1Wind.html" title=" " alt="" coords="645,1293,782,1318"/>
+<area shape="poly" id="edge48_Node000001_Node000071" title=" " alt="" coords="493,555,499,706,518,924,534,1036,555,1139,582,1223,598,1256,615,1280,629,1291,646,1298,644,1303,626,1295,611,1284,593,1258,577,1225,549,1141,528,1037,513,925,494,706,487,556"/>
 <area shape="rect" id="Node000002" href="$classSupla_1_1ElementWithChannelActions.html" title=" " alt="" coords="183,507,363,547"/>
 <area shape="poly" id="edge1_Node000001_Node000002" title=" " alt="" coords="378,524,410,524,410,530,378,530"/>
 <area shape="rect" id="Node000003" href="$classSupla_1_1Element.html" title="Base class for all elements of SuplaDevice." alt="" coords="16,489,124,514"/>
@@ -64,36 +64,36 @@
 <area shape="poly" id="edge24_Node000028_Node000029" title=" " alt="" coords="792,478,899,455,900,460,793,484"/>
 <area shape="rect" id="Node000031" href="$classSupla_1_1Sensor_1_1GeneralPurposeMeasurement.html" title=" " alt="" coords="863,481,1064,522"/>
 <area shape="poly" id="edge26_Node000030_Node000031" title=" " alt="" coords="826,528,864,520,865,525,827,533"/>
-<area shape="rect" id="Node000036" href="$classSupla_1_1Sensor_1_1GeneralPurposeMeter.html" title=" " alt="" coords="863,547,1064,587"/>
-<area shape="poly" id="edge27_Node000030_Node000036" title=" " alt="" coords="830,558,863,560,863,565,829,563"/>
-<area shape="rect" id="Node000040" href="$classSupla_1_1Sensor_1_1AHT.html" title=" " alt="" coords="896,612,1030,637"/>
-<area shape="poly" id="edge31_Node000039_Node000040" title=" " alt="" coords="728,812,749,773,779,728,816,683,860,646,894,631,897,636,863,651,820,687,783,731,754,776,733,814"/>
-<area shape="rect" id="Node000041" href="$classSupla_1_1Sensor_1_1DHT.html" title=" " alt="" coords="896,661,1030,686"/>
-<area shape="poly" id="edge32_Node000039_Node000041" title=" " alt="" coords="736,812,789,752,823,721,860,695,895,681,897,686,863,700,826,725,792,756,740,816"/>
-<area shape="rect" id="Node000042" href="$classSupla_1_1Sensor_1_1HygroMeter.html" title=" " alt="" coords="876,710,1050,736"/>
-<area shape="poly" id="edge33_Node000039_Node000042" title=" " alt="" coords="749,815,800,778,861,745,890,734,892,739,863,749,803,783,752,819"/>
-<area shape="rect" id="Node000044" href="$classSupla_1_1Sensor_1_1SCD4x.html" title=" " alt="" coords="890,760,1037,785"/>
-<area shape="poly" id="edge34_Node000039_Node000044" title=" " alt="" coords="785,819,861,794,901,783,902,788,862,799,786,824"/>
-<area shape="rect" id="Node000045" href="$classSupla_1_1Sensor_1_1SHT10.html" title=" " alt="" coords="889,809,1038,834"/>
-<area shape="poly" id="edge35_Node000039_Node000045" title=" " alt="" coords="818,834,888,827,889,832,818,839"/>
-<area shape="rect" id="Node000046" href="$classSupla_1_1Sensor_1_1SHT3x.html" title=" " alt="" coords="890,858,1037,884"/>
-<area shape="poly" id="edge36_Node000039_Node000046" title=" " alt="" coords="818,854,890,861,889,867,818,860"/>
-<area shape="rect" id="Node000047" href="$classSupla_1_1Sensor_1_1Si7021.html" title=" " alt="" coords="890,908,1037,933"/>
-<area shape="poly" id="edge37_Node000039_Node000047" title=" " alt="" coords="788,870,862,894,902,904,901,909,861,899,787,875"/>
-<area shape="rect" id="Node000048" href="$classSupla_1_1Sensor_1_1Si7021Sonoff.html" title=" " alt="" coords="871,957,1056,982"/>
-<area shape="poly" id="edge38_Node000039_Node000048" title=" " alt="" coords="753,875,803,911,863,943,893,954,891,959,861,948,801,915,750,879"/>
-<area shape="rect" id="Node000049" href="$classSupla_1_1Sensor_1_1ThermHygroPressMeter.html" title=" " alt="" coords="874,1007,1052,1047"/>
-<area shape="poly" id="edge39_Node000039_Node000049" title=" " alt="" coords="741,878,794,936,827,967,863,993,885,1004,882,1009,860,997,823,971,790,940,737,881"/>
-<area shape="rect" id="Node000054" href="$classSupla_1_1Sensor_1_1Thermometer.html" title=" " alt="" coords="871,1072,1056,1097"/>
-<area shape="poly" id="edge40_Node000039_Node000054" title=" " alt="" coords="732,880,752,922,781,970,818,1017,863,1057,886,1069,883,1073,860,1061,814,1021,777,973,748,924,727,883"/>
-<area shape="rect" id="Node000065" href="$classSupla_1_1Sensor_1_1VirtualThermHygroMeter.html" title=" " alt="" coords="873,1121,1054,1162"/>
-<area shape="poly" id="edge41_Node000039_Node000065" title=" " alt="" coords="728,881,746,932,775,993,813,1055,837,1083,863,1108,880,1119,877,1123,860,1112,833,1086,809,1058,770,995,741,934,723,883"/>
-<area shape="rect" id="Node000067" href="$classSupla_1_1Sensor_1_1ImpulseCounter.html" title=" " alt="" coords="864,1186,1062,1212"/>
-<area shape="poly" id="edge43_Node000066_Node000067" title=" " alt="" coords="824,1196,864,1196,864,1202,824,1202"/>
-<area shape="rect" id="Node000068" href="$classSupla_1_1Sensor_1_1OcrImpulseCounter.html" title=" " alt="" coords="876,1236,1050,1277"/>
-<area shape="poly" id="edge44_Node000066_Node000068" title=" " alt="" coords="820,1221,876,1234,875,1239,819,1226"/>
-<area shape="rect" id="Node000069" href="$classSupla_1_1Sensor_1_1SecondsCounter.html" title=" " alt="" coords="862,1301,1065,1326"/>
-<area shape="poly" id="edge45_Node000066_Node000069" title=" " alt="" coords="808,1225,815,1229,831,1244,840,1259,848,1273,863,1286,888,1298,886,1303,860,1291,844,1276,835,1261,827,1247,812,1233,806,1229"/>
-<area shape="rect" id="Node000071" href="$classSupla_1_1Sensor_1_1HX711.html" title=" " alt="" coords="890,1350,1037,1376"/>
-<area shape="poly" id="edge47_Node000070_Node000071" title=" " alt="" coords="803,1272,815,1278,831,1293,840,1308,848,1323,863,1337,890,1349,888,1354,860,1341,844,1326,835,1311,827,1296,812,1283,801,1276"/>
+<area shape="rect" id="Node000035" href="$classSupla_1_1Sensor_1_1GeneralPurposeMeter.html" title=" " alt="" coords="863,547,1064,587"/>
+<area shape="poly" id="edge27_Node000030_Node000035" title=" " alt="" coords="830,558,863,560,863,565,829,563"/>
+<area shape="rect" id="Node000039" href="$classSupla_1_1Sensor_1_1AHT.html" title=" " alt="" coords="896,612,1030,637"/>
+<area shape="poly" id="edge31_Node000038_Node000039" title=" " alt="" coords="728,812,749,773,779,728,816,683,860,646,894,631,897,636,863,651,820,687,783,731,754,776,733,814"/>
+<area shape="rect" id="Node000040" href="$classSupla_1_1Sensor_1_1DHT.html" title=" " alt="" coords="896,661,1030,686"/>
+<area shape="poly" id="edge32_Node000038_Node000040" title=" " alt="" coords="736,812,789,752,823,721,860,695,895,681,897,686,863,700,826,725,792,756,740,816"/>
+<area shape="rect" id="Node000041" href="$classSupla_1_1Sensor_1_1HygroMeter.html" title=" " alt="" coords="876,710,1050,736"/>
+<area shape="poly" id="edge33_Node000038_Node000041" title=" " alt="" coords="749,815,800,778,861,745,890,734,892,739,863,749,803,783,752,819"/>
+<area shape="rect" id="Node000043" href="$classSupla_1_1Sensor_1_1SCD4x.html" title=" " alt="" coords="890,760,1037,785"/>
+<area shape="poly" id="edge34_Node000038_Node000043" title=" " alt="" coords="785,819,861,794,901,783,902,788,862,799,786,824"/>
+<area shape="rect" id="Node000044" href="$classSupla_1_1Sensor_1_1SHT10.html" title=" " alt="" coords="889,809,1038,834"/>
+<area shape="poly" id="edge35_Node000038_Node000044" title=" " alt="" coords="818,834,888,827,889,832,818,839"/>
+<area shape="rect" id="Node000045" href="$classSupla_1_1Sensor_1_1SHT3x.html" title=" " alt="" coords="890,858,1037,884"/>
+<area shape="poly" id="edge36_Node000038_Node000045" title=" " alt="" coords="818,854,890,861,889,867,818,860"/>
+<area shape="rect" id="Node000046" href="$classSupla_1_1Sensor_1_1Si7021.html" title=" " alt="" coords="890,908,1037,933"/>
+<area shape="poly" id="edge37_Node000038_Node000046" title=" " alt="" coords="788,870,862,894,902,904,901,909,861,899,787,875"/>
+<area shape="rect" id="Node000047" href="$classSupla_1_1Sensor_1_1Si7021Sonoff.html" title=" " alt="" coords="871,957,1056,982"/>
+<area shape="poly" id="edge38_Node000038_Node000047" title=" " alt="" coords="753,875,803,911,863,943,893,954,891,959,861,948,801,915,750,879"/>
+<area shape="rect" id="Node000048" href="$classSupla_1_1Sensor_1_1ThermHygroPressMeter.html" title=" " alt="" coords="874,1007,1052,1047"/>
+<area shape="poly" id="edge39_Node000038_Node000048" title=" " alt="" coords="741,878,794,936,827,967,863,993,885,1004,882,1009,860,997,823,971,790,940,737,881"/>
+<area shape="rect" id="Node000053" href="$classSupla_1_1Sensor_1_1Thermometer.html" title=" " alt="" coords="871,1072,1056,1097"/>
+<area shape="poly" id="edge40_Node000038_Node000053" title=" " alt="" coords="732,880,752,922,781,970,818,1017,863,1057,886,1069,883,1073,860,1061,814,1021,777,973,748,924,727,883"/>
+<area shape="rect" id="Node000064" href="$classSupla_1_1Sensor_1_1VirtualThermHygroMeter.html" title=" " alt="" coords="873,1121,1054,1162"/>
+<area shape="poly" id="edge41_Node000038_Node000064" title=" " alt="" coords="728,881,746,932,775,993,813,1055,837,1083,863,1108,880,1119,877,1123,860,1112,833,1086,809,1058,770,995,741,934,723,883"/>
+<area shape="rect" id="Node000066" href="$classSupla_1_1Sensor_1_1ImpulseCounter.html" title=" " alt="" coords="864,1186,1062,1212"/>
+<area shape="poly" id="edge43_Node000065_Node000066" title=" " alt="" coords="824,1196,864,1196,864,1202,824,1202"/>
+<area shape="rect" id="Node000067" href="$classSupla_1_1Sensor_1_1OcrImpulseCounter.html" title=" " alt="" coords="876,1236,1050,1277"/>
+<area shape="poly" id="edge44_Node000065_Node000067" title=" " alt="" coords="820,1221,876,1234,875,1239,819,1226"/>
+<area shape="rect" id="Node000068" href="$classSupla_1_1Sensor_1_1SecondsCounter.html" title=" " alt="" coords="862,1301,1065,1326"/>
+<area shape="poly" id="edge45_Node000065_Node000068" title=" " alt="" coords="808,1225,815,1229,831,1244,840,1259,848,1273,863,1286,888,1298,886,1303,860,1291,844,1276,835,1261,827,1247,812,1233,806,1229"/>
+<area shape="rect" id="Node000070" href="$classSupla_1_1Sensor_1_1HX711.html" title=" " alt="" coords="890,1350,1037,1376"/>
+<area shape="poly" id="edge47_Node000069_Node000070" title=" " alt="" coords="803,1272,815,1278,831,1293,840,1308,848,1323,863,1337,890,1349,888,1354,860,1341,844,1326,835,1311,827,1296,812,1283,801,1276"/>
 </map>
