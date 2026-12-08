@@ -9,7 +9,6 @@
 #if !defined(SUPLA_TEST)
 #if defined(ARDUINO) || defined(SUPLA_LINUX) || defined(SUPLA_FREERTOS)
 // TODO(klew): implement sw update for remaining targets
-__attribute__((weak))
 Supla::Device::SwUpdate *Supla::Device::SwUpdate::Create(
     SuplaDeviceClass *sdc, const char *newUrl, Supla::SwUpdateMode mode) {
   (void)(newUrl);
@@ -21,18 +20,12 @@ Supla::Device::SwUpdate *Supla::Device::SwUpdate::Create(
 #endif  // !SUPLA_TEST
 
 Supla::Device::SwUpdate::~SwUpdate() {
-  if (newVersion) {
-    delete[] newVersion;
-    newVersion = nullptr;
-  }
-  if (updateUrl) {
-    delete[] updateUrl;
-    updateUrl = nullptr;
-  }
-  if (changelogUrl) {
-    delete[] changelogUrl;
-    changelogUrl = nullptr;
-  }
+  delete[] newVersion;
+  newVersion = nullptr;
+  delete[] updateUrl;
+  updateUrl = nullptr;
+  delete[] changelogUrl;
+  changelogUrl = nullptr;
 }
 
 Supla::Device::SwUpdate::SwUpdate(SuplaDeviceClass *sdc,

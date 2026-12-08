@@ -3,6 +3,7 @@
 
 #include "binary_base.h"
 
+#include <supla/protocol/mqtt/binary_sensor_mqtt.h>
 #include <supla/time.h>
 #include <supla/events.h>
 #include <supla/log_wrapper.h>
@@ -12,6 +13,18 @@
 #include <supla/protocol/protocol_layer.h>
 #include <supla/element_with_channel_actions.h>
 #include <string.h>
+
+#ifndef ARDUINO_ARCH_AVR
+namespace Supla {
+namespace Protocol {
+
+void RegisterBinarySensorMqttIfLinked() {
+  RegisterBinarySensorMqttHandler();
+}
+
+}  // namespace Protocol
+}  // namespace Supla
+#endif
 
 using Supla::Sensor::BinaryBase;
 
@@ -135,11 +148,7 @@ void BinaryBase::purgeConfig() {
 }
 
 Supla::ApplyConfigResult BinaryBase::applyChannelConfig(
-    TSD_ChannelConfig *newConfig, bool local) {
-  SUPLA_LOG_DEBUG("Binary[%d] processing%s channel config",
-                  getChannelNumber(),
-                  local ? " local" : "");
-
+    TSD_ChannelConfig *newConfig, bool) {
   if (newConfig->ConfigSize == 0) {
     SUPLA_LOG_DEBUG("Binary[%d] config missing on server",
         getChannelNumber());
@@ -152,16 +161,6 @@ Supla::ApplyConfigResult BinaryBase::applyChannelConfig(
 
   TChannelConfig_BinarySensor *serverConfig =
       reinterpret_cast<TChannelConfig_BinarySensor *>(newConfig->Config);
-
-  SUPLA_LOG_DEBUG("Binary[%d] received serverInvertLogic %d, timeoutDs %d, "
-                  "filteringTimeMs %d, sensitivity %d, "
-                  "localAlarmIndication %d",
-                  getChannelNumber(),
-                  serverConfig->InvertedLogic,
-                  serverConfig->Timeout,
-                  serverConfig->FilteringTimeMs,
-                  serverConfig->Sensitivity,
-                  serverConfig->LocalAlarmIndication);
 
   bool configChanged = false;
 

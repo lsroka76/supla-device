@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: AC SOFTWARE SP. Z O.O.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifndef ARDUINO_ARCH_AVR
+#include <supla/channels/server_stream_backend.h>
+#endif
 #include "supla_srpc.h"
 
 #ifndef __STDC_FORMAT_MACROS
@@ -13,9 +16,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <supla-common/srpc.h>
+#include <supla/suplan/remote_resource_manager.h>
+#include <supla/suplan/bootstrap.h>
+#include <supla/suplan/resource_binding_manager.h>
 #include <supla/channels/channel.h>
 #include <supla/clock/clock.h>
 #include <supla/device/channel_conflict_resolver.h>
+#include <supla/device/notifications.h>
 #include <supla/device/register_device.h>
 #include <supla/device/remote_device_config.h>
 #include <supla/device/supla_ca_cert.h>
@@ -25,6 +32,7 @@
 #include <supla/storage/storage.h>
 #include <supla/time.h>
 #include <supla/tools.h>
+#include <new>
 
 namespace Supla::Protocol {
 struct CalCfgResultPendingItem {
@@ -43,12 +51,56 @@ bool Supla::Protocol::SuplaSrpc::isSuplaSSLEnabled = true;
 static const char wrongCert[] = "SUPLA";
 
 namespace {
+static_assert(sizeof(TAction_HVAC_Parameters) == 11);
+
+constexpr int kSyncDoneMinProtoVersion = 29;
+constexpr int kTemporaryUnlockMinProtoVersion = 29;
+
+bool shouldTrackDeviceCalCfgResult(
+    const TDS_DeviceCalCfgResult &result,
+    Supla::Protocol::CalCfgResultPending &pending) {
+  if (result.Result != SUPLA_CALCFG_RESULT_TRUE) {
+    return false;
+  }
+  if (result.Command == SUPLA_CALCFG_CMD_CHECK_FIRMWARE_UPDATE) {
+    return true;
+  }
+  if (result.Command != SUPLA_CALCFG_CMD_START_SUBDEVICE_PAIRING ||
+      result.DataSize < offsetof(TCalCfg_SubdevicePairingResult, Name) ||
+      result.DataSize > sizeof(TCalCfg_SubdevicePairingResult)) {
+    return false;
+  }
+
+  const auto status =
+      result.Data[offsetof(TCalCfg_SubdevicePairingResult, PairingResult)];
+  // Keep the original receiver during pairing. An ONGOING reply can restore
+  // tracking if the pending entry was cleared on disconnect.
+  return status == SUPLA_CALCFG_PAIRINGRESULT_PROCEDURE_STARTED ||
+         (status == SUPLA_CALCFG_PAIRINGRESULT_ONGOING &&
+          pending.get(result.ChannelNumber, result.Command) == nullptr);
+}
+
 Supla::Client *createNetworkClient() {
   auto network = Supla::Network::Instance();
   if (network != nullptr) {
     return network->createClient();
   }
   return Supla::ClientBuilder();
+}
+
+bool supLanTlsRequired(SuplaDeviceClass *device) {
+#ifndef ARDUINO_ARCH_AVR
+  const auto srpc = device ? device->getSrpcLayer() : nullptr;
+  if (srpc && srpc->serverIdentity().storageUnsupported()) return false;
+#endif
+  if (Supla::RegisterDevice::getRegDevHeaderPtr()->Flags &
+      SUPLA_DEVICE_FLAG_SUPLAN_SUPPORTED) return true;
+#ifndef ARDUINO_ARCH_AVR
+  return Supla::Device::hasSupLanServerStack(device);
+#else
+  (void)device;
+  return false;
+#endif
 }
 
 uint8_t effectiveSrpcVersion(int requestedVersion) {
@@ -60,6 +112,127 @@ uint8_t effectiveSrpcVersion(int requestedVersion) {
 }
 
 #if SUPLA_SRPC_PACKET_LOG_ENABLED && !defined(SUPLA_DISABLE_LOGS)
+template <typename T>
+const T *supLanPacket(const uint8_t *buf, size_t size,
+                      size_t minimum = sizeof(T)) {
+  return buf && size >= minimum && size <= sizeof(T)
+      ? reinterpret_cast<const T *>(buf) : nullptr;
+}
+
+bool logSupLanPacket(const char *direction, int callId, const char *callName,
+                      const uint8_t *buf, size_t size) {
+  const TSuplaSuplanPeerContext *context = nullptr;
+  uint32_t revision = 0;
+  const char *field = "Result";
+  unsigned detail = 0;
+  const char *key = "";
+  switch (callId) {
+    case SUPLA_SD_CALL_SET_SUPLAN_SOURCE_ASSOCIATION: {
+      using Packet = TSDS_SuplaSetSuplanSourceAssociation;
+      constexpr size_t header = offsetof(Packet, Acl);
+      const auto *data = supLanPacket<Packet>(buf, size, header);
+      if (data && data->AclEntryCount <= SUPLA_SUPLAN_MAX_ACL_ENTRIES &&
+          size == header + data->AclEntryCount * sizeof(data->Acl[0])) {
+        context = &data->PeerContext;
+        revision = data->AclRevision;
+        field = "Entries";
+        detail = data->AclEntryCount;
+      }
+      break;
+    }
+    case SUPLA_SD_CALL_SET_SUPLAN_DESTINATION_ASSOCIATION: {
+      using Packet = TSDS_SuplaSetSuplanDestinationAssociation;
+      constexpr size_t header = offsetof(Packet, Resources);
+      const auto *data = supLanPacket<Packet>(buf, size, header);
+      key = ", PeerKey=<redacted>";
+      if (data && data->ResourceCount <= SUPLA_SUPLAN_MAX_ACL_ENTRIES &&
+          size == header + data->ResourceCount * sizeof(data->Resources[0])) {
+        context = &data->PeerContext;
+        revision = data->AclRevision;
+        field = "Entries";
+        detail = data->ResourceCount;
+      }
+      break;
+    }
+    case SUPLA_DS_CALL_SET_SUPLAN_SOURCE_ASSOCIATION_RESULT: {
+      key = ", PeerKey=<redacted>";
+      const auto *data =
+          supLanPacket<TDS_SuplaSetSuplanSourceAssociationResult>(buf, size);
+      if (data) {
+        context = &data->PeerContext;
+        revision = data->AclRevision;
+        detail = data->Result;
+      }
+      break;
+    }
+    case SUPLA_DS_CALL_SET_SUPLAN_DESTINATION_ASSOCIATION_RESULT: {
+      const auto *data =
+          supLanPacket<TDS_SuplaSetSuplanDestinationAssociationResult>(
+              buf, size);
+      if (data) {
+        context = &data->PeerContext;
+        revision = data->AclRevision;
+        detail = data->Result;
+      }
+      break;
+    }
+    case SUPLA_SD_CALL_SUPLAN_DEVICE_IDENTITIES: {
+      using Packet = TSD_SuplaDeviceIdentities;
+      constexpr size_t header = offsetof(Packet, ChannelId);
+      const auto *data = supLanPacket<Packet>(buf, size, header);
+      if (data && data->ChannelCount >= 0 &&
+          data->ChannelCount <= SUPLA_CHANNELMAXCOUNT &&
+          size == header + data->ChannelCount * sizeof(data->ChannelId[0])) {
+        SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu {DeviceId=%" PRId32
+            ", Channels=%" PRId32 "}", direction, callName, callId, size,
+            static_cast<int32_t>(data->DeviceId),
+            static_cast<int32_t>(data->ChannelCount));
+        return true;
+      }
+      break;
+    }
+    case SUPLA_DS_CALL_SUPLAN_DEVICE_IDENTITIES_RESULT: {
+      const auto *data =
+          supLanPacket<TDS_SuplaDeviceIdentitiesResult>(buf, size);
+      if (data) {
+        SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu {Result=%u, RootEpoch=%"
+            PRIu32 "}", direction, callName, callId, size,
+            static_cast<unsigned>(data->Result),
+            static_cast<uint32_t>(data->RootEpoch));
+        return true;
+      }
+      break;
+    }
+    case SUPLA_DS_CALL_ENSURE_SUPLAN_RESOURCE_ACCESS:
+    case SUPLA_SD_CALL_ENSURE_SUPLAN_RESOURCE_ACCESS_RESULT:
+    case SUPLA_DS_CALL_ENSURE_SUPLAN_RESOURCE_SHARE:
+    case SUPLA_SD_CALL_ENSURE_SUPLAN_RESOURCE_SHARE_RESULT:
+    case SUPLA_SD_CALL_REMOTE_CHANNEL_STATE:
+      SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu", direction, callName, callId,
+                      size);
+      return true;
+    default:
+      return false;
+  }
+  if (context) {
+    SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu {Src=%u:%" PRIu32
+        ", Dst=%u:%" PRIu32 ", RootEpoch=%" PRIu32 ", Generation=%" PRIu32
+        ", AclRevision=%" PRIu32 ", %s=%u%s}", direction,
+        callName, callId, size,
+        static_cast<unsigned>(context->SourceNodeIdNamespace),
+        static_cast<uint32_t>(context->SourceNodeId),
+        static_cast<unsigned>(context->DestinationNodeIdNamespace),
+        static_cast<uint32_t>(context->DestinationNodeId),
+        static_cast<uint32_t>(context->RootEpoch),
+        static_cast<uint32_t>(context->PeerGeneration),
+        revision, field, detail, key);
+  } else {
+    SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu {InvalidSize%s}", direction,
+                    callName, callId, size, key);
+  }
+  return true;
+}
+
 void logRawHexDump(const char *direction,
                    int callId,
                    const char *callName,
@@ -70,111 +243,133 @@ void logRawHexDump(const char *direction,
 const char *safeCallName(int callId) {
   switch (callId) {
     case SUPLA_DCS_CALL_GETVERSION:
-      return "GETVERSION";
+      return "GET_VER";
     case SUPLA_SDC_CALL_GETVERSION_RESULT:
-      return "GETVERSION_RESULT";
+      return "GET_VER_RES";
     case SUPLA_SDC_CALL_VERSIONERROR:
-      return "VERSIONERROR";
+      return "VER_ERR";
     case SUPLA_DCS_CALL_PING_SERVER:
       return "PING";
     case SUPLA_SDC_CALL_PING_SERVER_RESULT:
       return "PONG";
     case SUPLA_DCS_CALL_SET_ACTIVITY_TIMEOUT:
-      return "SET_ACTIVITY_TIMEOUT";
+      return "SET_ACTIV_TIMEOUT";
     case SUPLA_SDC_CALL_SET_ACTIVITY_TIMEOUT_RESULT:
-      return "SET_ACTIVITY_TIMEOUT_RESULT";
+      return "SET_ACTIV_TIMEOUT_RES";
     case SUPLA_DCS_CALL_GET_REGISTRATION_ENABLED:
-      return "GET_REGISTRATION_ENABLED";
+      return "GET_REG_EN";
     case SUPLA_SDC_CALL_GET_REGISTRATION_ENABLED_RESULT:
-      return "GET_REGISTRATION_ENABLED_RESULT";
+      return "GET_REG_EN_RES";
     case SUPLA_DCS_CALL_GET_USER_LOCALTIME:
-      return "GET_USER_LOCALTIME";
+      return "GET_LOCAL_TIME";
     case SUPLA_DCS_CALL_GET_USER_LOCALTIME_RESULT:
-      return "GET_USER_LOCALTIME_RESULT";
+      return "GET_LOCAL_TIME_RES";
     case SUPLA_CSD_CALL_GET_CHANNEL_STATE:
-      return "GET_CHANNEL_STATE";
+      return "GET_CH_STATE";
     case SUPLA_DSC_CALL_CHANNEL_STATE_RESULT:
-      return "CHANNEL_STATE_RESULT";
+      return "CH_STATE_RES";
     case SUPLA_DS_CALL_REGISTER_DEVICE:
-      return "REGISTER_DEVICE";
+      return "REG_DEV";
     case SUPLA_DS_CALL_REGISTER_DEVICE_B:
-      return "REGISTER_DEVICE_B";
+      return "REG_DEV_B";
     case SUPLA_DS_CALL_REGISTER_DEVICE_C:
-      return "REGISTER_DEVICE_C";
+      return "REG_DEV_C";
     case SUPLA_DS_CALL_REGISTER_DEVICE_D:
-      return "REGISTER_DEVICE_D";
+      return "REG_DEV_D";
     case SUPLA_DS_CALL_REGISTER_DEVICE_E:
-      return "REGISTER_DEVICE_E";
+      return "REG_DEV_E";
     case SUPLA_DS_CALL_REGISTER_DEVICE_F:
-      return "REGISTER_DEVICE_F";
+      return "REG_DEV_F";
     case SUPLA_DS_CALL_REGISTER_DEVICE_G:
-      return "REGISTER_DEVICE_G";
+      return "REG_DEV_G";
     case SUPLA_SD_CALL_REGISTER_DEVICE_RESULT:
-      return "REGISTER_DEVICE_RESULT";
+      return "REG_DEV_RES";
     case SUPLA_SD_CALL_REGISTER_DEVICE_RESULT_B:
-      return "REGISTER_DEVICE_RESULT_B";
+      return "REG_DEV_RES_B";
     case SUPLA_SD_CALL_DEVICE_SYNC_DONE:
-      return "DEVICE_SYNC_DONE";
+      return "DEV_SYNC_DONE";
+    case SUPLA_SD_CALL_SUPLAN_DEVICE_IDENTITIES:
+      return "SUPLAN_DEVICE_IDENTITIES";
+    case SUPLA_DS_CALL_SUPLAN_DEVICE_IDENTITIES_RESULT:
+      return "SUPLAN_DEVICE_IDENTITIES_RESULT";
+    case SUPLA_SD_CALL_SET_SUPLAN_SOURCE_ASSOCIATION:
+      return "SET_SUPLAN_SOURCE_ASSOCIATION";
+    case SUPLA_DS_CALL_SET_SUPLAN_SOURCE_ASSOCIATION_RESULT:
+      return "SET_SUPLAN_SOURCE_ASSOCIATION_RESULT";
+    case SUPLA_SD_CALL_SET_SUPLAN_DESTINATION_ASSOCIATION:
+      return "SET_SUPLAN_DESTINATION_ASSOCIATION";
+    case SUPLA_DS_CALL_SET_SUPLAN_DESTINATION_ASSOCIATION_RESULT:
+      return "SET_SUPLAN_DESTINATION_ASSOCIATION_RESULT";
+    case SUPLA_DS_CALL_ENSURE_SUPLAN_RESOURCE_ACCESS:
+      return "ENSURE_SUPLAN_RESOURCE_ACCESS";
+    case SUPLA_SD_CALL_ENSURE_SUPLAN_RESOURCE_ACCESS_RESULT:
+      return "ENSURE_SUPLAN_RESOURCE_ACCESS_RESULT";
+    case SUPLA_DS_CALL_ENSURE_SUPLAN_RESOURCE_SHARE:
+      return "ENSURE_SUPLAN_RESOURCE_SHARE";
+    case SUPLA_SD_CALL_ENSURE_SUPLAN_RESOURCE_SHARE_RESULT:
+      return "ENSURE_SUPLAN_RESOURCE_SHARE_RESULT";
+    case SUPLA_SD_CALL_REMOTE_CHANNEL_STATE:
+      return "REMOTE_CHANNEL_STATE";
     case SUPLA_DS_CALL_SET_DEVICE_CONFIG:
-      return "SET_DEVICE_CONFIG";
+      return "SET_DEV_CFG";
     case SUPLA_SD_CALL_SET_DEVICE_CONFIG:
-      return "SET_DEVICE_CONFIG";
+      return "SET_DEV_CFG";
     case SUPLA_DS_CALL_SET_CHANNEL_CONFIG:
-      return "SET_CHANNEL_CONFIG";
+      return "SET_CH_CFG";
     case SUPLA_SD_CALL_SET_CHANNEL_CONFIG:
-      return "SET_CHANNEL_CONFIG";
+      return "SET_CH_CFG";
     case SUPLA_DS_CALL_GET_CHANNEL_CONFIG:
-      return "GET_CHANNEL_CONFIG";
+      return "GET_CH_CFG";
     case SUPLA_SD_CALL_GET_CHANNEL_CONFIG_RESULT:
-      return "GET_CHANNEL_CONFIG_RESULT";
+      return "GET_CH_CFG_RES";
     case SUPLA_SD_CALL_SET_CHANNEL_CONFIG_RESULT:
-      return "SET_CHANNEL_CONFIG_RESULT";
+      return "SET_CH_CFG_RES";
     case SUPLA_DS_CALL_SET_CHANNEL_CONFIG_RESULT:
-      return "SET_CHANNEL_CONFIG_RESULT";
+      return "SET_CH_CFG_RES";
     case SUPLA_SD_CALL_SET_DEVICE_CONFIG_RESULT:
-      return "SET_DEVICE_CONFIG_RESULT";
+      return "SET_DEV_CFG_RES";
     case SUPLA_DS_CALL_SET_DEVICE_CONFIG_RESULT:
-      return "SET_DEVICE_CONFIG_RESULT";
+      return "SET_DEV_CFG_RES";
     case SUPLA_DS_CALL_GET_FIRMWARE_UPDATE_URL:
-      return "GET_FIRMWARE_UPDATE_URL";
+      return "GET_FW_UPD_URL";
     case SUPLA_SD_CALL_GET_FIRMWARE_UPDATE_URL_RESULT:
-      return "GET_FIRMWARE_UPDATE_URL_RESULT";
+      return "GET_FW_UPD_URL_RES";
     case SUPLA_DCS_CALL_SET_CHANNEL_CAPTION:
-      return "SET_CHANNEL_CAPTION";
+      return "SET_CH_CAPTION";
     case SUPLA_SCD_CALL_SET_CHANNEL_CAPTION_RESULT:
-      return "SET_CHANNEL_CAPTION_RESULT";
+      return "SET_CH_CAPTION_RES";
     case SUPLA_SD_CALL_CHANNEL_SET_VALUE:
-      return "CHANNEL_SET_VALUE";
+      return "CH_SET_VAL";
     case SUPLA_SD_CALL_CHANNELGROUP_SET_VALUE:
-      return "CHANNELGROUP_SET_VALUE";
+      return "CH_GRP_SET_VAL";
     case SUPLA_DS_CALL_CHANNEL_SET_VALUE_RESULT:
-      return "CHANNEL_SET_VALUE_RESULT";
+      return "CH_SET_VAL_RES";
     case SUPLA_DS_CALL_DEVICE_CHANNEL_VALUE_CHANGED:
-      return "DEVICE_CHANNEL_VALUE_CHANGED";
+      return "DEV_CH_VAL_CHG";
     case SUPLA_DS_CALL_DEVICE_CHANNEL_VALUE_CHANGED_B:
-      return "DEVICE_CHANNEL_VALUE_CHANGED_B";
+      return "DEV_CH_VAL_CHG_B";
     case SUPLA_DS_CALL_DEVICE_CHANNEL_VALUE_CHANGED_C:
-      return "VALUE_CHANGED_C";
+      return "DEV_CH_VAL_CHG_C";
     case SUPLA_DS_CALL_DEVICE_CHANNEL_EXTENDEDVALUE_CHANGED:
-      return "DEVICE_CHANNEL_EXTENDEDVALUE_CHANGED";
+      return "DEV_CH_EXT_VAL_CHG";
     case SUPLA_SD_CALL_DEVICE_CALCFG_REQUEST:
-      return "DEVICE_CALCFG_REQUEST";
+      return "DEV_CALCFG_REQ";
     case SUPLA_DS_CALL_DEVICE_CALCFG_RESULT:
-      return "DEVICE_CALCFG_RESULT";
+      return "DEV_CALCFG_RES";
     case SUPLA_DS_CALL_GET_CHANNEL_FUNCTIONS:
-      return "GET_CHANNEL_FUNCTIONS";
+      return "GET_CH_FUNCS";
     case SUPLA_SD_CALL_GET_CHANNEL_FUNCTIONS_RESULT:
-      return "GET_CHANNEL_FUNCTIONS_RESULT";
+      return "GET_CH_FUNCS_RES";
     case SUPLA_SD_CALL_CHANNEL_CONFIG_FINISHED:
-      return "CHANNEL_CONFIG_FINISHED";
+      return "CH_CFG_END";
     case SUPLA_DS_CALL_ACTIONTRIGGER:
-      return "ACTIONTRIGGER";
+      return "AT";
     case SUPLA_DS_CALL_REGISTER_PUSH_NOTIFICATION:
-      return "REGISTER_PUSH_NOTIFICATION";
+      return "REG_PUSH";
     case SUPLA_DS_CALL_SEND_PUSH_NOTIFICATION:
-      return "SEND_PUSH_NOTIFICATION";
+      return "SEND_PUSH";
     case SUPLA_DS_CALL_SET_SUBDEVICE_DETAILS:
-      return "SET_SUBDEVICE_DETAILS";
+      return "SET_SUBDEV_DETAILS";
     default:
       break;
   }
@@ -306,7 +501,7 @@ bool looksLikeRegisterDeviceHeader(int callId,
     return false;
   }
 
-  return packet->data_size > sizeof(TDS_SuplaRegisterDeviceHeader);
+  return packet->data_size >= sizeof(TDS_SuplaRegisterDeviceHeader);
 }
 
 bool looksLikeRegisterDeviceChannelChunk(int callId,
@@ -324,17 +519,17 @@ bool looksLikeRegisterDeviceChannelChunk(int callId,
 
 const char *registerDeviceChannelFuncFieldName(int callId, int channelType) {
   if (channelType == SUPLA_CHANNELTYPE_ACTIONTRIGGER) {
-    return "ActionTriggerCaps";
+    return "ATCaps";
   }
 
   if (callId == SUPLA_DS_CALL_REGISTER_DEVICE_G &&
       (channelType == SUPLA_CHANNELTYPE_DIMMER ||
        channelType == SUPLA_CHANNELTYPE_RGBLEDCONTROLLER ||
        channelType == SUPLA_CHANNELTYPE_DIMMERANDRGBLED)) {
-    return "RGBW_FuncList";
+    return "RGBWFuncs";
   }
 
-  return "FuncList";
+  return "Funcs";
 }
 
 #if __cplusplus >= 201703L
@@ -475,8 +670,8 @@ void logRegisterDeviceHeader(int callId,
                   sizeof(escapedServerName));
 
   SUPLA_LOG_DEBUG(
-      "SRPC %s call=%s(%d) size=%zu wire_proto=%u "
-      "payload={Email=<redacted>, AuthKey=<redacted>, "
+      "SRPC %s %s(%d) size=%zu wire_proto=%u "
+      "{Email=<redacted>, AuthKey=<redacted>, "
       "GUID=<redacted>}",
       direction,
       callName,
@@ -484,13 +679,14 @@ void logRegisterDeviceHeader(int callId,
       size,
       static_cast<unsigned int>(packet->version));
 
+  Supla::LogIndent headerDetailsIndent;
   SUPLA_LOG_DEBUG("SRPC cont=[Name=\"%s\", SoftVer=\"%s\"]",
                   escapedName,
                   escapedSoftVer);
 
   SUPLA_LOG_DEBUG(
-      "SRPC cont=[ServerName=\"%s\", Flags=0x%" PRIX32
-      ", ManufacturerID=%d, ProductID=%d, channel_count=%u]",
+      "SRPC cont=[Server=\"%s\", Flags=0x%" PRIX32
+      ", MfrId=%d, ProdId=%d, ChCount=%u]",
       escapedServerName,
       static_cast<uint32_t>(header.Flags),
       static_cast<int16_t>(header.ManufacturerID),
@@ -523,8 +719,8 @@ void logSubdeviceDetails(int callId,
                   sizeof(escapedSerialNumber));
 
   SUPLA_LOG_DEBUG(
-      "SRPC %s call=%s(%d) size=%zu payload={SubDeviceId=%u, Name=\"%s\", "
-      "SoftVer=\"%s\", ProductCode=\"%s\", SerialNumber=\"%s\"}",
+      "SRPC %s %s(%d) size=%zu {SubDevId=%u, Name=\"%s\", "
+      "SoftVer=\"%s\", ProdCode=\"%s\", Serial=\"%s\"}",
       direction,
       callName,
       callId,
@@ -548,7 +744,7 @@ void logSetChannelCaption(int callId,
                   sizeof(escapedCaption));
 
   SUPLA_LOG_DEBUG(
-      "SRPC %s call=%s(%d) size=%zu payload={ChannelNumber=%u, "
+      "SRPC %s %s(%d) size=%zu {Ch=%u, "
       "CaptionSize=%" PRIu32 ", Caption=\"%s\"}",
       direction,
       callName,
@@ -571,8 +767,8 @@ void logSetChannelCaptionResult(int callId,
                   sizeof(escapedCaption));
 
   SUPLA_LOG_DEBUG(
-      "SRPC %s call=%s(%d) size=%zu payload={ChannelNumber=%u, "
-      "ResultCode=%u, CaptionSize=%" PRIu32 ", Caption=\"%s\"}",
+      "SRPC %s %s(%d) size=%zu {Ch=%u, "
+      "Res=%u, CaptionSize=%" PRIu32 ", Caption=\"%s\"}",
       direction,
       callName,
       callId,
@@ -594,9 +790,9 @@ void logDeviceCalCfgRequest(int callId,
 
   if (request->Command == SUPLA_CALCFG_CMD_SET_CFG_MODE_PASSWORD) {
     SUPLA_LOG_DEBUG(
-        "SRPC %s call=%s(%d) size=%zu payload={SenderID=%" PRId32
-        ", ChannelNumber=%" PRId32 ", Command=%" PRId32
-        ", SuperUserAuthorized=%u, DataType=%" PRId32 ", DataSize=%" PRIu32
+        "SRPC %s %s(%d) size=%zu {SenderID=%" PRId32
+        ", Ch=%" PRId32 ", Cmd=%" PRId32
+        ", SuperAuth=%u, DataType=%" PRId32 ", DataSize=%" PRIu32
         ", Data=<redacted>}",
         direction,
         callName,
@@ -612,9 +808,9 @@ void logDeviceCalCfgRequest(int callId,
   }
 
   SUPLA_LOG_DEBUG(
-      "SRPC %s call=%s(%d) size=%zu payload={SenderID=%" PRId32
-      ", ChannelNumber=%" PRId32 ", Command=%" PRId32
-      ", SuperUserAuthorized=%u, DataType=%" PRId32 ", DataSize=%" PRIu32
+      "SRPC %s %s(%d) size=%zu {SenderID=%" PRId32
+      ", Ch=%" PRId32 ", Cmd=%" PRId32
+      ", SuperAuth=%u, DataType=%" PRId32 ", DataSize=%" PRIu32
       "}",
       direction,
       callName,
@@ -630,7 +826,7 @@ void logDeviceCalCfgRequest(int callId,
   const size_t headerSize = offsetof(TSD_DeviceCalCfgRequest, Data);
   const size_t dataSize = static_cast<size_t>(request->DataSize);
   if (dataSize == 0) {
-    SUPLA_LOG_DEBUG("SRPC %s call=%s(%d) payload={Data=<empty>}",
+    SUPLA_LOG_DEBUG("SRPC %s %s(%d) {Data=<empty>}",
                     direction,
                     callName,
                     callId);
@@ -638,7 +834,7 @@ void logDeviceCalCfgRequest(int callId,
   }
   if (dataSize > SUPLA_CALCFG_DATA_MAXSIZE) {
     SUPLA_LOG_DEBUG(
-        "SRPC %s call=%s(%d) payload={Data=<invalid-size>, DataSize=%zu}",
+        "SRPC %s %s(%d) {Data=<invalid-size>, DataSize=%zu}",
         direction,
         callName,
         callId,
@@ -649,7 +845,7 @@ void logDeviceCalCfgRequest(int callId,
     const size_t availableSize = size > headerSize ? size - headerSize : 0;
     (void)(availableSize);
     SUPLA_LOG_DEBUG(
-        "SRPC %s call=%s(%d) payload={Data=<truncated>, DataSize=%zu, "
+        "SRPC %s %s(%d) {Data=<truncated>, DataSize=%zu, "
         "Available=%zu}",
         direction,
         callName,
@@ -671,12 +867,16 @@ void logChannelConfigRawPayload(int callId,
                                 const TSD_ChannelConfig *request,
                                 const char *direction,
                                 const char *callName) {
+  if (!supla_log_is_enabled(LOG_VERBOSE)) {
+    return;
+  }
+  Supla::LogIndent payloadIndent;
   logRawHexDump(direction,
                 callId,
                 callName,
                 reinterpret_cast<const uint8_t *>(request->Config),
                 request->ConfigSize,
-                false);
+                true);
 }
 
 void logChannelConfigOcrPayload(int callId,
@@ -685,8 +885,8 @@ void logChannelConfigOcrPayload(int callId,
                                 const char *callName) {
   if (request->ConfigSize < sizeof(TChannelConfig_OCR)) {
     SUPLA_LOG_DEBUG(
-        "SRPC %s call=%s(%d) payload={ChannelNumber=%u, Func=%" PRId32 ", "
-        "ConfigType=%u(%s), ConfigSize=%u, OCR=<truncated>}",
+        "SRPC %s %s(%d) {Ch=%u, Func=%" PRId32 ", "
+        "CfgType=%u(%s), CfgSize=%u, OCR=<truncated>}",
         direction,
         callName,
         callId,
@@ -708,11 +908,11 @@ void logChannelConfigOcrPayload(int callId,
       ocrConfig.Host, sizeof(ocrConfig.Host), escapedHost, sizeof(escapedHost));
 
   SUPLA_LOG_DEBUG(
-      "SRPC %s call=%s(%d) payload={ChannelNumber=%u, Func=%" PRId32 ", "
-      "ConfigType=%u(%s), ConfigSize=%u, OCR={AuthKey=<redacted>, "
-      "Host=\"%s\", PhotoIntervalSec=%" PRIu32 ", LightingMode=0x%" PRIX32
-      "%08" PRIX32 ", LightingLevel=%u, MaximumIncrement=0x%" PRIX32
-      "%08" PRIX32 ", AvailableLightingModes=0x%" PRIX32 "%08" PRIX32 "}}",
+      "SRPC %s %s(%d) {Ch=%u, Func=%" PRId32 ", "
+      "CfgType=%u(%s), CfgSize=%u, OCR={AuthKey=<redacted>, "
+      "Host=\"%s\", PhotoSec=%" PRIu32 ", LightMode=0x%" PRIX32
+      "%08" PRIX32 ", LightLevel=%u, MaxInc=0x%" PRIX32
+      "%08" PRIX32 ", AvailLightModes=0x%" PRIX32 "%08" PRIX32 "}}",
       direction,
       callName,
       callId,
@@ -733,7 +933,8 @@ void logSetChannelConfigRequest(int callId,
                                 const TSD_ChannelConfig *request,
                                 const char *direction,
                                 const char *callName,
-                                size_t size) {
+                                size_t size,
+                                bool dumpPayload) {
   if (request == nullptr) {
     return;
   }
@@ -744,9 +945,9 @@ void logSetChannelConfigRequest(int callId,
   (void)configTypeName;
 
   SUPLA_LOG_DEBUG(
-      "SRPC %s call=%s(%d) size=%zu payload={ChannelNumber=%u, Func=%" PRId32
+      "SRPC %s %s(%d) size=%zu {Ch=%u, Func=%" PRId32
       ", "
-      "ConfigType=%u(%s), ConfigSize=%u}",
+      "CfgType=%u(%s), CfgSize=%u%s}",
       direction,
       callName,
       callId,
@@ -755,10 +956,15 @@ void logSetChannelConfigRequest(int callId,
       static_cast<int32_t>(request->Func),
       static_cast<unsigned int>(request->ConfigType),
       configTypeName,
-      static_cast<unsigned int>(request->ConfigSize));
+      static_cast<unsigned int>(request->ConfigSize),
+      dumpPayload ? "" : ", Cfg=<redacted>");
+
+  if (!dumpPayload) {
+    return;
+  }
 
   if (configSize == 0) {
-    SUPLA_LOG_DEBUG("SRPC %s call=%s(%d) payload={Config=<empty>}",
+    SUPLA_LOG_DEBUG("SRPC %s %s(%d) {Cfg=<empty>}",
                     direction,
                     callName,
                     callId);
@@ -767,7 +973,7 @@ void logSetChannelConfigRequest(int callId,
 
   if (size < headerSize + configSize) {
     SUPLA_LOG_DEBUG(
-        "SRPC %s call=%s(%d) payload={Config=<truncated>, expected=%zu}",
+        "SRPC %s %s(%d) {Cfg=<truncated>, expected=%zu}",
         direction,
         callName,
         callId,
@@ -786,7 +992,7 @@ void logSetChannelConfigRequest(int callId,
       logChannelConfigRawPayload(callId, request, direction, callName);
       return;
     default:
-      SUPLA_LOG_DEBUG("SRPC %s call=%s(%d) payload={Config=<unsupported type>}",
+      SUPLA_LOG_DEBUG("SRPC %s %s(%d) {Cfg=<unsupported type>}",
                       direction,
                       callName,
                       callId);
@@ -813,11 +1019,11 @@ void logRegisterDeviceChannelChunk(int callId,
           : static_cast<uint32_t>(channel->FuncList);
   (void)funcFieldValue;
 
-  SUPLA_LOG_DEBUG(
-      "SRPC %s call=%s(%d) size=%zu payload={Number=%u, Type=%" PRId32
-      ", %s=0x%" PRIX32 ", Default=%" PRId32 ", Flags=0x%" PRIX32 "%08" PRIX32
-      ", Offline=%u(%s), ValueValidityTimeSec=%" PRIu32 ", "
-      "value[8]=%s, DefaultIcon=%u}",
+  SUPLA_LOG_VERBOSE(
+      "SRPC %s %s(%d) size=%zu {Ch=%u, Type=%" PRId32
+      ", %s=0x%" PRIX32 ", DefFunc=%" PRId32 ", Flags=0x%" PRIX32 "%08" PRIX32
+      ", Offline=%u(%s), ValidSec=%" PRIu32 ", "
+      "Val[8]=%s, DefIcon=%u}",
       direction,
       callName,
       callId,
@@ -861,11 +1067,11 @@ void logRegisterDeviceChannelChunk(int callId,
     funcFieldValue = channel->FuncList;
   }
 
-  SUPLA_LOG_DEBUG(
-      "SRPC %s call=%s(%d) size=%zu payload={Number=%u, Type=%" PRId32
-      ", %s=0x%" PRIX32 ", Default=%" PRId32 ", Flags=0x%" PRIX32 "%08" PRIX32
-      ", Offline=%u(%s), ValueValidityTimeSec=%" PRIu32 ", "
-      "value[8]=%s, DefaultIcon=%u, SubDeviceId=%u}",
+  SUPLA_LOG_VERBOSE(
+      "SRPC %s %s(%d) size=%zu {Ch=%u, Type=%" PRId32
+      ", %s=0x%" PRIX32 ", DefFunc=%" PRId32 ", Flags=0x%" PRIX32 "%08" PRIX32
+      ", Offline=%u(%s), ValidSec=%" PRIu32 ", "
+      "Val[8]=%s, DefIcon=%u, SubDevId=%u}",
       direction,
       callName,
       callId,
@@ -895,8 +1101,8 @@ void logDeviceChannelValueChanged(int callId,
                         sizeof(valueHex));
 
   SUPLA_LOG_VERBOSE(
-      "SRPC %s call=%s(%d) size=%zu payload={ChannelNumber=%u, Offline=%u, "
-      "ValidityTimeSec=%" PRIu32 ", value[8]=%s}",
+      "SRPC %s %s(%d) size=%zu {Ch=%u, Offline=%u, "
+      "ValidSec=%" PRIu32 ", Val[8]=%s}",
       direction,
       callName,
       callId,
@@ -939,14 +1145,14 @@ void logRawHexDump(const char *direction,
 
     if (firstChunk) {
       if (verbose) {
-        SUPLA_LOG_VERBOSE("SRPC %s call=%s(%d) size=%zu raw=[%s]",
+        SUPLA_LOG_VERBOSE("SRPC %s %s(%d) size=%zu raw=[%s]",
                           direction,
                           callName,
                           callId,
                           size,
                           tmp);
       } else {
-        SUPLA_LOG_DEBUG("SRPC %s call=%s(%d) size=%zu raw=[%s]",
+        SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu raw=[%s]",
                         direction,
                         callName,
                         callId,
@@ -1016,7 +1222,12 @@ Supla::Protocol::SuplaSrpc::SuplaSrpc(SuplaDeviceClass *sdc, int version)
       adErrorLogged(false),
       writeFailure(false),
       ownsSelectedCertificate(false),
-      versionErrorDisconnectPending(false) {
+      versionErrorDisconnectPending(false),
+      shareResponsePending(false),
+      ensureResponsePending(false),
+      discardShareResponse(false),
+      discardEnsureResponse(false),
+      connectionPending(false) {
   setSuplaCACert(::suplaCACert);
   setSupla3rdPartyCACert(::supla3rdCACert);
 }
@@ -1070,6 +1281,43 @@ void Supla::Protocol::SuplaSrpc::logSrpcPacket(bool send,
 
   const char *direction = send ? "TX" : "RX";
   const char *callName = callIdToName(callId);
+  if (logSupLanPacket(direction, callId, callName, buf, size)) return;
+
+  if ((callId == SUPLA_SD_CALL_SET_CHANNEL_CONFIG_RESULT ||
+       callId == SUPLA_DS_CALL_SET_CHANNEL_CONFIG_RESULT) &&
+      buf != nullptr && size == sizeof(TSDS_SetChannelConfigResult)) {
+    const auto *result =
+        reinterpret_cast<const TSDS_SetChannelConfigResult *>(buf);
+    SUPLA_LOG_DEBUG(
+        "SRPC %s %s(%d) size=%zu {Ch=%u, CfgType=%u(%s), Res=%u(%s)}",
+        direction, callName, callId, size,
+        static_cast<unsigned int>(result->ChannelNumber),
+        static_cast<unsigned int>(result->ConfigType),
+        channelConfigTypeName(result->ConfigType),
+        static_cast<unsigned int>(result->Result),
+        configResultToCStr(result->Result));
+    return;
+  }
+
+  if (callId == SUPLA_SD_CALL_CHANNEL_CONFIG_FINISHED && buf != nullptr &&
+      size == sizeof(TSD_ChannelConfigFinished)) {
+    const auto *request =
+        reinterpret_cast<const TSD_ChannelConfigFinished *>(buf);
+    SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu {Ch=%u}",
+                    direction, callName, callId, size,
+                    static_cast<unsigned int>(request->ChannelNumber));
+    return;
+  }
+
+  if (callId == SUPLA_DCS_CALL_SET_ACTIVITY_TIMEOUT && buf != nullptr &&
+      size == sizeof(TDCS_SuplaSetActivityTimeout)) {
+    const auto *request =
+        reinterpret_cast<const TDCS_SuplaSetActivityTimeout *>(buf);
+    SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu {TimeoutSec=%u}",
+                    direction, callName, callId, size,
+                    static_cast<unsigned int>(request->activity_timeout));
+    return;
+  }
 
   if (looksLikeRegisterDeviceHeader(callId, buf, size)) {
     logRegisterDeviceHeader(callId, buf, size, direction, callName);
@@ -1077,6 +1325,9 @@ void Supla::Protocol::SuplaSrpc::logSrpcPacket(bool send,
   }
 
   if (looksLikeRegisterDeviceChannelChunk(callId, buf, size)) {
+    if (!supla_log_is_enabled(LOG_VERBOSE)) {
+      return;
+    }
     if (callId == SUPLA_DS_CALL_REGISTER_DEVICE_F) {
       logRegisterDeviceChannelChunk(
           callId,
@@ -1109,23 +1360,12 @@ void Supla::Protocol::SuplaSrpc::logSrpcPacket(bool send,
       callId == SUPLA_DS_CALL_SET_CHANNEL_CONFIG) {
     if (size >= offsetof(TSD_ChannelConfig, Config)) {
       auto *request = reinterpret_cast<const TSD_ChannelConfig *>(buf);
-      if (shouldDumpRawChannelConfig(request)) {
-        logSetChannelConfigRequest(callId, request, direction, callName, size);
-      } else {
-        SUPLA_LOG_DEBUG(
-            "SRPC %s call=%s(%d) size=%zu payload={ChannelNumber=%u, "
-            "Func=%" PRId32
-            ", ConfigType=%u(%s), ConfigSize=%u, Config=<redacted>}",
-            direction,
-            callName,
-            callId,
-            size,
-            static_cast<unsigned int>(request->ChannelNumber),
-            static_cast<int32_t>(request->Func),
-            static_cast<unsigned int>(request->ConfigType),
-            channelConfigTypeName(request->ConfigType),
-            static_cast<unsigned int>(request->ConfigSize));
-      }
+      logSetChannelConfigRequest(callId,
+                                 request,
+                                 direction,
+                                 callName,
+                                 size,
+                                 shouldDumpRawChannelConfig(request));
       return;
     }
   }
@@ -1172,20 +1412,15 @@ void Supla::Protocol::SuplaSrpc::logSrpcPacket(bool send,
     return;
   }
 
-  if (callId == SUPLA_DCS_CALL_PING_SERVER) {
-    SUPLA_LOG_DEBUG("SRPC %s call=%s(%d) size=%zu", direction, callName, callId,
-                    size);
-    return;
-  }
-
-  if (callId == SUPLA_SDC_CALL_PING_SERVER_RESULT) {
-    SUPLA_LOG_DEBUG("SRPC %s call=%s(%d) size=%zu", direction, callName, callId,
+  if (callId == SUPLA_DCS_CALL_PING_SERVER ||
+      callId == SUPLA_SDC_CALL_PING_SERVER_RESULT) {
+    SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu", direction, callName, callId,
                     size);
     return;
   }
 
   if (isSensitiveCallId(callId) || buf == nullptr || size == 0) {
-    SUPLA_LOG_DEBUG("SRPC %s call=%s(%d) size=%zu payload=<redacted>",
+    SUPLA_LOG_DEBUG("SRPC %s %s(%d) size=%zu {<redacted>}",
                     direction,
                     callName,
                     callId,
@@ -1202,11 +1437,15 @@ const char *Supla::Protocol::SuplaSrpc::callIdToName(int callId) {
 
 bool Supla::Protocol::SuplaSrpc::isSensitiveCallId(int callId) {
   switch (callId) {
+    case SUPLA_DS_CALL_SET_SUPLAN_SOURCE_ASSOCIATION_RESULT:
+    case SUPLA_SD_CALL_SET_SUPLAN_DESTINATION_ASSOCIATION:
     case SUPLA_DS_CALL_REGISTER_DEVICE:
     case SUPLA_DS_CALL_REGISTER_DEVICE_B:
     case SUPLA_DS_CALL_REGISTER_DEVICE_C:
     case SUPLA_DS_CALL_REGISTER_DEVICE_D:
     case SUPLA_DS_CALL_REGISTER_DEVICE_E:
+    case SUPLA_DS_CALL_REGISTER_DEVICE_F:
+    case SUPLA_DS_CALL_REGISTER_DEVICE_G:
       return true;
     default:
       return false;
@@ -1215,6 +1454,11 @@ bool Supla::Protocol::SuplaSrpc::isSensitiveCallId(int callId) {
 #endif  // SUPLA_SRPC_PACKET_LOG_ENABLED && !SUPLA_DISABLE_LOGS
 
 Supla::Protocol::SuplaSrpc::~SuplaSrpc() {
+#ifndef ARDUINO_ARCH_AVR
+  cancelAutodiscover();
+  delete serverStream;
+  serverStream = nullptr;
+#endif
   if (client) {
     client->stop();
     delete client;
@@ -1240,11 +1484,15 @@ void Supla::Protocol::SuplaSrpc::releaseOwnedCertificate() {
 }
 
 void Supla::Protocol::SuplaSrpc::setNetworkClient(Supla::Client *newClient) {
-  if (client) {
-    delete client;
-  }
+  connectionPending = false;
+  delete client;
   client = newClient;
   initClient();
+}
+
+bool Supla::Protocol::SuplaSrpc::tlsConfigured() const {
+  return port == 2016 || (port == -1 && isSuplaSSLEnabled) ||
+      (supLanTlsRequired(sdc) && port != 2015 && isSuplaSSLEnabled);
 }
 
 void Supla::Protocol::SuplaSrpc::initClient() {
@@ -1256,16 +1504,18 @@ void Supla::Protocol::SuplaSrpc::initClient() {
     }
   }
   client->setSdc(sdc);
-  client->setDebugLogs(verboseLog);
-  if (port == 2016 || (port == -1 && isSuplaSSLEnabled)) {
+  // Arbitrary TCP fragments cannot be redacted by call ID. Use the SRPC
+  // packet logger, which suppresses credential-bearing payloads instead.
+  client->setDebugLogs(false);
+  if (tlsConfigured()) {
     client->setSSLEnabled(true);
     client->setCACert(selectedCertificate);
   }
 }
 
-void Supla::Protocol::SuplaSrpc::setLowLevelDebugLogs(bool value) {
+void Supla::Protocol::SuplaSrpc::setLowLevelDebugLogs(bool) {
   if (client != nullptr) {
-    client->setDebugLogs(value);
+    client->setDebugLogs(false);
   }
 }
 
@@ -1277,6 +1527,7 @@ bool Supla::Protocol::SuplaSrpc::onLoadConfig() {
   }
 
   releaseOwnedCertificate();
+  if (supLanTlsRequired(sdc) && client) disconnect();
   bool configComplete = true;
   char buf[256] = {};
 
@@ -1285,9 +1536,19 @@ bool Supla::Protocol::SuplaSrpc::onLoadConfig() {
     enabled = true;
     memset(buf, 0, sizeof(buf));
     if (cfg->getSuplaServer(buf) && strlen(buf) > 0) {
-      sdc->setServer(buf);
+      if (client && strcmp(buf, Supla::RegisterDevice::getServerName())) {
+        cancelPendingConnection();
+        if (client->connected()) disconnect();
+      }
+      Supla::RegisterDevice::setServerName(buf);
       configEmpty = false;
     } else {
+#ifndef ARDUINO_ARCH_AVR
+      const auto configured = Supla::RegisterDevice::getServerName();
+      if (configured && *configured &&
+          !Supla::Device::ServerIdentity::configuredService(cfg, configured))
+        return false;
+#endif
       SUPLA_LOG_INFO("Config incomplete: missing server");
 #ifdef ARDUINO_ARCH_AVR
       configComplete = false;
@@ -1304,7 +1565,7 @@ bool Supla::Protocol::SuplaSrpc::onLoadConfig() {
       configComplete = false;
     }
 
-    if (port == 2016 || (port == -1 && isSuplaSSLEnabled)) {
+    if (tlsConfigured()) {
       bool usePublicServer =
           Supla::RegisterDevice::isSuplaPublicServerConfigured();
       selectedCertificate = suplaCACert;
@@ -1374,10 +1635,29 @@ bool Supla::Protocol::SuplaSrpc::onLoadConfig() {
       }
     }
   } else {
+    cancelPendingConnection();
+    if (client && client->connected()) disconnect();
+    deinitializeSrpc();
+    registered = 0;
     enabled = false;
   }
 
   return configComplete;
+}
+
+void Supla::Protocol::SuplaSrpc::restoreServerIdentity() {
+#ifndef ARDUINO_ARCH_AVR
+  auto config = Supla::Storage::ConfigInstance();
+  if (effectiveSrpcVersion(version) < SUPLA_SUPLAN_MIN_PROTO_VERSION) {
+    if (!serverIdentityState.loadForLegacy(config)) {
+      sdc->addLastStateLog("SupLAN migration failed. Restart device to retry.");
+      SUPLA_LOG_ERROR("SupLAN: migration to legacy protocol failed. "
+                      "Continuing with legacy SRPC. Restart device to retry.");
+    }
+  } else {
+    serverIdentityState.load(config);
+  }
+#endif  // !ARDUINO_ARCH_AVR
 }
 
 void Supla::Protocol::SuplaSrpc::onInit() {
@@ -1385,7 +1665,7 @@ void Supla::Protocol::SuplaSrpc::onInit() {
     return;
   }
 
-  if (port == 2016 || (port == -1 && isSuplaSSLEnabled)) {
+  if (tlsConfigured()) {
     auto cfg = Supla::Storage::ConfigInstance();
 
     if (!cfg && (suplaCACert != nullptr || supla3rdPartyCACert != nullptr)) {
@@ -1419,12 +1699,22 @@ _supla_int_t Supla::dataRead(void *buf, _supla_int_t count, void *userParams) {
   if (srpcLayer == nullptr || srpcLayer->client == nullptr) {
     return 0;
   }
+  if (supLanTlsRequired(srpcLayer->getSdc()) &&
+      !srpcLayer->client->isSecure()) {
+    srpcLayer->markWriteFailure();
+    return 0;
+  }
   return srpcLayer->client->read(reinterpret_cast<uint8_t *>(buf), count);
 }
 
 _supla_int_t Supla::dataWrite(void *buf, _supla_int_t count, void *userParams) {
   auto srpcLayer = reinterpret_cast<Supla::Protocol::SuplaSrpc *>(userParams);
   if (srpcLayer == nullptr || srpcLayer->client == nullptr) {
+    return 0;
+  }
+  if (supLanTlsRequired(srpcLayer->getSdc()) &&
+      !srpcLayer->client->isSecure()) {
+    srpcLayer->markWriteFailure();
     return 0;
   }
   if (srpcLayer->hasWriteFailure()) {
@@ -1463,9 +1753,18 @@ void Supla::messageReceived(void *srpc,
   Supla::Protocol::SuplaSrpc *suplaSrpc =
       reinterpret_cast<Supla::Protocol::SuplaSrpc *>(userParam);
 
+  // SRPC callbacks are synchronous on their owning parser. Retired parsers
+  // must never update the live connection's transactions or stream cache.
+  if (srpc && !suplaSrpc->ownsSrpc(srpc)) return;
   suplaSrpc->updateLastResponseTime();
 
   if (SUPLA_RESULT_TRUE == (getDataResult = srpc_getdata(srpc, &rd, 0))) {
+    if (!suplaSrpc->supportsSrpcCall(rd.call_id)) {
+      srpc_rd_free(&rd);
+      return;
+    }
+
+    Supla::LogIndent messageIndent;
     switch (rd.call_id) {
       case SUPLA_SDC_CALL_VERSIONERROR:
         suplaSrpc->onVersionError(rd.data.sdc_version_error);
@@ -1476,6 +1775,50 @@ void Supla::messageReceived(void *srpc,
       case SUPLA_SD_CALL_REGISTER_DEVICE_RESULT_B:
         suplaSrpc->onRegisterResultB(rd.data.sd_register_device_result_b);
         break;
+      case SUPLA_SD_CALL_ENSURE_SUPLAN_RESOURCE_ACCESS_RESULT:
+        if (rd.data.sd_ensure_suplan_resource_access_result &&
+            suplaSrpc->acceptEnsureResult()) {
+          for (auto layer = Supla::Protocol::ProtocolLayer::first(); layer;
+               layer = layer->next()) {
+            if (layer->getSdc() == suplaSrpc->getSdc()) {
+              layer->ensureResourceAccessResult(
+                  *rd.data.sd_ensure_suplan_resource_access_result);
+            }
+          }
+        }
+        break;
+
+      case SUPLA_SD_CALL_REMOTE_CHANNEL_STATE:
+#ifndef ARDUINO_ARCH_AVR
+        if (protoVersion >= SUPLA_SUPLAN_MIN_PROTO_VERSION &&
+            suplaSrpc->ownsSrpc(srpc))
+          suplaSrpc->onRemoteChannelState(rd.data.sd_remote_channel_state);
+#endif
+        break;
+
+      case SUPLA_SD_CALL_ENSURE_SUPLAN_RESOURCE_SHARE_RESULT:
+        if (rd.data.sd_ensure_suplan_resource_share_result &&
+            suplaSrpc->acceptShareResult()) {
+          for (auto layer = Supla::Protocol::ProtocolLayer::first(); layer;
+               layer = layer->next()) {
+            if (layer->getSdc() == suplaSrpc->getSdc())
+              layer->ensureResourceShareResult(
+                  *rd.data.sd_ensure_suplan_resource_share_result);
+          }
+        }
+        break;
+
+      case SUPLA_SD_CALL_SUPLAN_DEVICE_IDENTITIES:
+        suplaSrpc->onDeviceIdentities(rd.data.sd_suplan_device_identities);
+        break;
+      case SUPLA_SD_CALL_SET_SUPLAN_SOURCE_ASSOCIATION:
+        suplaSrpc->onSetSuplanSourceAssociation(
+            rd.data.sd_set_suplan_source_association);
+        break;
+      case SUPLA_SD_CALL_SET_SUPLAN_DESTINATION_ASSOCIATION:
+        suplaSrpc->onSetSuplanDestinationAssociation(
+            rd.data.sd_set_suplan_destination_association);
+        break;
       case SUPLA_SD_CALL_DEVICE_SYNC_DONE:
         suplaSrpc->onDeviceSyncDone();
         break;
@@ -1484,7 +1827,7 @@ void Supla::messageReceived(void *srpc,
             rd.data.sd_channel_new_value->ChannelNumber);
         if (element) {
           int actionResult =
-              element->handleNewValueFromServer(rd.data.sd_channel_new_value);
+              element->handleRemoteNewValue(rd.data.sd_channel_new_value);
           if (actionResult != -1) {
             srpc_ds_async_set_channel_result(
                 srpc,
@@ -1540,9 +1883,8 @@ void Supla::messageReceived(void *srpc,
           // it to SuplaDeviceClass instance
           result.Result = suplaSrpc->getSdc()->handleCalcfgFromServer(
               rd.data.sd_device_calcfg_request, &result);
-          if ((result.Command == SUPLA_CALCFG_CMD_START_SUBDEVICE_PAIRING ||
-               result.Command == SUPLA_CALCFG_CMD_CHECK_FIRMWARE_UPDATE) &&
-              result.Result == SUPLA_CALCFG_RESULT_TRUE) {
+          if (shouldTrackDeviceCalCfgResult(result,
+                                           suplaSrpc->calCfgResultPending)) {
             suplaSrpc->calCfgResultPending.set(
                 result.ChannelNumber, result.ReceiverID, result.Command, 0);
           }
@@ -1649,13 +1991,6 @@ void Supla::messageReceived(void *srpc,
           result.Result = SUPLA_RESULTCODE_CHANNELNOTFOUND;
           auto element =
               Supla::Element::getElementByChannelNumber(request->ChannelNumber);
-          SUPLA_LOG_INFO(
-              "Channel[%d] Received SetChannelConfig: fnc %d"
-              ", config type %d, config size %d",
-              request->ChannelNumber,
-              request->Func,
-              request->ConfigType,
-              request->ConfigSize);
 
           if (element) {
             switch (request->ConfigType) {
@@ -1680,11 +2015,12 @@ void Supla::messageReceived(void *srpc,
                 "Error: couldn't find element for a requested channel [%d]",
                 request->ChannelNumber);
           }
-          SUPLA_LOG_INFO(
-              "Channel[%d] Sending SetChannelConfigResult %s (%d)",
-              request->ChannelNumber,
-              Supla::Protocol::SuplaSrpc::configResultToCStr(result.Result),
-              result.Result);
+          if (result.Result != SUPLA_CONFIG_RESULT_TRUE) {
+            SUPLA_LOG_WARNING("Channel[%d] config reply %s (%d), type=%u",
+                request->ChannelNumber,
+                Supla::Protocol::SuplaSrpc::configResultToCStr(result.Result),
+                result.Result, request->ConfigType);
+          }
           srpc_ds_async_set_channel_config_result(srpc, &result);
         }
         break;
@@ -1716,7 +2052,7 @@ void Supla::messageReceived(void *srpc,
             newValue.DurationMS = groupNewValue->DurationMS;
             memcpy(
                 newValue.value, groupNewValue->value, SUPLA_CHANNELVALUE_SIZE);
-            element->handleNewValueFromServer(&newValue);
+            element->handleRemoteNewValue(&newValue);
           } else {
             SUPLA_LOG_WARNING(
                 "Error: couldn't find element for a requested channel [%d]",
@@ -1730,9 +2066,6 @@ void Supla::messageReceived(void *srpc,
         if (request) {
           auto element =
               Supla::Element::getElementByChannelNumber(request->ChannelNumber);
-          SUPLA_LOG_INFO("Channel[%d] Received ChannelConfigFinished",
-                         request->ChannelNumber);
-
           if (element) {
             element->handleChannelConfigFinished(request->ChannelNumber);
           } else {
@@ -1744,8 +2077,6 @@ void Supla::messageReceived(void *srpc,
         break;
       }
       case SUPLA_SCD_CALL_SET_CHANNEL_CAPTION_RESULT:
-        SUPLA_LOG_DEBUG("Channel[%d] Receieved setChannelCaptionResult",
-                        rd.data.scd_set_caption_result->ChannelNumber);
         break;
       default:
         SUPLA_LOG_WARNING("Received unknown message from server! (call_id: %d)",
@@ -1778,6 +2109,7 @@ void Supla::Protocol::SuplaSrpc::onRegisterResultB(
   auto regDevResult =
       reinterpret_cast<TSD_SuplaRegisterDeviceResult *>(registerDeviceResultB);
   onRegisterResult(regDevResult);
+  if (regDevResult->result_code == SUPLA_RESULTCODE_TLS_REQUIRED) return;
 
   // Handle channel conflict report
   SUPLA_LOG_DEBUG("onRegisterResultB: %d, report size: %d",
@@ -1789,7 +2121,8 @@ void Supla::Protocol::SuplaSrpc::onRegisterResultB(
   bool hasConflictChannelMissingOnServer = false;
   bool hasConflictChannelMissingOnDevice = false;
   if (registerDeviceResultB->channel_report_size <
-      Supla::RegisterDevice::getMaxChannelNumberUsed() + 1) {
+      static_cast<unsigned int>(
+          Supla::RegisterDevice::getMaxChannelNumberUsed() + 1)) {
     SUPLA_LOG_WARNING(
         "RegisterResultB: conflict server report has %d entries, device has "
         "channel with max number %d",
@@ -1797,11 +2130,12 @@ void Supla::Protocol::SuplaSrpc::onRegisterResultB(
         Supla::RegisterDevice::getMaxChannelNumberUsed());
     hasConflictChannelMissingOnServer = true;
   }
-  for (int i = 0; i < registerDeviceResultB->channel_report_size; i++) {
+  for (unsigned int i = 0;
+       i < registerDeviceResultB->channel_report_size; i++) {
     if (registerDeviceResultB->channel_report[i] == 0 &&
         !Supla::RegisterDevice::isChannelNumberFree(i)) {
       SUPLA_LOG_WARNING(
-          "Channel[%d]: is present on device, but missing on server side", i);
+          "Channel[%d] is present on device, but missing on server side", i);
       hasConflictChannelMissingOnServer = true;
       continue;
     }
@@ -1810,7 +2144,7 @@ void Supla::Protocol::SuplaSrpc::onRegisterResultB(
          CHANNEL_REPORT_CHANNEL_REGISTERED) &&
         Supla::RegisterDevice::isChannelNumberFree(i)) {
       SUPLA_LOG_ERROR(
-          "Channel[%d]: is registered on server side, but missing on device",
+          "Channel[%d] is registered on server side, but missing on device",
           i);
       hasConflictChannelMissingOnDevice = true;
       continue;
@@ -1818,7 +2152,7 @@ void Supla::Protocol::SuplaSrpc::onRegisterResultB(
 
     if ((registerDeviceResultB->channel_report[i] &
          CHANNEL_REPORT_INCORRECT_CHANNEL_TYPE)) {
-      SUPLA_LOG_WARNING("Channel[%d]: channel type mismatch", i);
+      SUPLA_LOG_WARNING("Channel[%d] channel type mismatch", i);
       hasConflictInvalidType = true;
       continue;
     }
@@ -1852,12 +2186,27 @@ void Supla::Protocol::SuplaSrpc::onRegisterResult(
     case SUPLA_RESULTCODE_IDENTIFY_REQUESTED:
       serverActivityTimeout = registerDeviceResult->activity_timeout;
       registered = 1;
+#ifndef ARDUINO_ARCH_AVR
+      ensureResponsePending = false;
+      discardEnsureResponse = false;
+      shareResponsePending = false;
+      discardShareResponse = false;
+      serverIdentityState.registrationSucceeded();
+      for (auto layer = Supla::Protocol::ProtocolLayer::first(); layer;
+           layer = layer->next()) {
+        if (layer->getSdc() == sdc && layer->remoteChannels()) {
+          layer->remoteChannels()->serverReconnected();
+          const auto resources = layer->remoteResources();
+          if (resources && resources->bindings)
+            resources->bindings->serverReconnected();
+        }
+      }
+#endif  // !ARDUINO_ARCH_AVR
       // A TCP connection alone is not enough to end the failure sequence.
       // Reset backoff only after the server accepts registration.
       reconnectAttemptCounter = 0;
-      SUPLA_LOG_DEBUG(
-          "Device registered (activity timeout %d s, server version: %d, "
-          "server min version: %d)",
+      SUPLA_LOG_INFO(
+          "SUPLA: registered, TimeoutSec=%d, Proto=%d, MinProto=%d",
           registerDeviceResult->activity_timeout,
           registerDeviceResult->version,
           registerDeviceResult->version_min);
@@ -1865,7 +2214,6 @@ void Supla::Protocol::SuplaSrpc::onRegisterResult(
       sdc->status(STATUS_REGISTERED_AND_READY, F("Registered and ready"));
 
       if (serverActivityTimeout != activityTimeoutS) {
-        SUPLA_LOG_DEBUG("Changing activity timeout to %d s", activityTimeoutS);
         TDCS_SuplaSetActivityTimeout at;
         at.activity_timeout = activityTimeoutS;
         srpc_dcs_async_set_activity_timeout(srpc, &at);
@@ -1897,6 +2245,11 @@ void Supla::Protocol::SuplaSrpc::onRegisterResult(
 
     case SUPLA_RESULTCODE_GUID_ERROR:
       sdc->status(STATUS_INVALID_GUID, F("Incorrect device GUID!"), true);
+      break;
+
+    case SUPLA_RESULTCODE_TLS_REQUIRED:
+      sdc->status(STATUS_SERVER_DISCONNECTED,
+                  F("SupLAN registration requires TLS"), true);
       break;
 
     case SUPLA_RESULTCODE_AUTHKEY_ERROR:
@@ -1968,14 +2321,155 @@ void Supla::Protocol::SuplaSrpc::onSetActivityTimeoutResult(
   SUPLA_LOG_DEBUG("Activity timeout set to %d s", result->activity_timeout);
 }
 
+#ifndef ARDUINO_ARCH_AVR
+bool Supla::Protocol::SuplaSrpc::rotateServerRoot() {
+  if (!serverIdentityState.rotateRoot()) {
+    return false;
+  }
+  for (auto layer = Supla::Protocol::ProtocolLayer::first(); layer;
+               layer = layer->next()) {
+    if (layer->getSdc() == sdc) layer->suplanIdentityChanged();
+  }
+  disconnect();
+  return true;
+}
+#endif  // !ARDUINO_ARCH_AVR
+
+void Supla::Protocol::SuplaSrpc::onSetSuplanSourceAssociation(
+    const TSDS_SuplaSetSuplanSourceAssociation *request) {
+  if (!request || !srpc || !client || !client->isSecure()) return;
+  TDS_SuplaSetSuplanSourceAssociationResult result = {};
+  result.PeerContext = request->PeerContext;
+  result.AclRevision = request->AclRevision;
+  result.Result = SUPLA_SUPLAN_RESULT_UNSUPPORTED;
+#ifndef ARDUINO_ARCH_AVR
+  if (effectiveSrpcVersion(version) >= SUPLA_SUPLAN_MIN_PROTO_VERSION &&
+      serverIdentityState.capable()) {
+    if (!isRegisteredAndReady()) {
+      result.Result = SUPLA_SUPLAN_RESULT_INVALID_ARGUMENT;
+    } else {
+      for (auto layer = Supla::Protocol::ProtocolLayer::first(); layer;
+               layer = layer->next()) {
+        if (layer->getSdc() == sdc &&
+            layer->setSuplanSourceAssociation(*request, &result)) break;
+      }
+    }
+  }
+#endif  // !ARDUINO_ARCH_AVR
+  SUPLA_LOG_DEBUG("SupLAN SourceAssociation result=%u revision=%" PRIu32,
+                  static_cast<unsigned>(result.Result), result.AclRevision);
+  srpc_ds_async_set_suplan_source_association_result(srpc, &result);
+  memset(result.PeerKey, 0, sizeof(result.PeerKey));
+}
+
+void Supla::Protocol::SuplaSrpc::onSetSuplanDestinationAssociation(
+    const TSDS_SuplaSetSuplanDestinationAssociation *request) {
+  if (!request || !srpc || !client || !client->isSecure()) return;
+  TDS_SuplaSetSuplanDestinationAssociationResult result = {};
+  result.PeerContext = request->PeerContext;
+  result.AclRevision = request->AclRevision;
+  result.Result = SUPLA_SUPLAN_RESULT_UNSUPPORTED;
+#ifndef ARDUINO_ARCH_AVR
+  if (effectiveSrpcVersion(version) >= SUPLA_SUPLAN_MIN_PROTO_VERSION &&
+      serverIdentityState.capable()) {
+    if (!isRegisteredAndReady()) {
+      result.Result = SUPLA_SUPLAN_RESULT_INVALID_ARGUMENT;
+    } else {
+      for (auto layer = Supla::Protocol::ProtocolLayer::first(); layer;
+               layer = layer->next()) {
+        if (layer->getSdc() == sdc &&
+            layer->setSuplanDestinationAssociation(*request, &result)) break;
+      }
+    }
+  }
+#endif  // !ARDUINO_ARCH_AVR
+  srpc_ds_async_set_suplan_destination_association_result(srpc, &result);
+}
+
+void Supla::Protocol::SuplaSrpc::onDeviceIdentities(
+    const TSD_SuplaDeviceIdentities *snapshot) {
+  if (!snapshot || !srpc) {
+    return;
+  }
+  TDS_SuplaDeviceIdentitiesResult result = {};
+#ifdef ARDUINO_ARCH_AVR
+  result.Result = SUPLA_SUPLAN_RESULT_UNSUPPORTED;
+#else
+  if (effectiveSrpcVersion(version) < SUPLA_SUPLAN_MIN_PROTO_VERSION ||
+      !serverIdentityState.capable()) {
+    result.Result = SUPLA_SUPLAN_RESULT_UNSUPPORTED;
+    result.RootEpoch = serverIdentityState.rootEpoch();
+  } else if (isRegisteredAndReady()) {
+    const bool wasTransition = serverIdentityState.identityTransition();
+    result = serverIdentityState.accept(*snapshot);
+    if (!wasTransition && serverIdentityState.identityTransition()) {
+      for (auto element = Supla::Element::begin(); element;
+           element = element->next()) element->onServerIdentityTransition();
+    }
+    for (auto layer = Supla::Protocol::ProtocolLayer::first(); layer;
+               layer = layer->next()) {
+      if (layer->getSdc() == sdc) layer->suplanIdentityChanged();
+    }
+  } else {
+    result.Result = SUPLA_SUPLAN_RESULT_INVALID_ARGUMENT;
+    result.RootEpoch = serverIdentityState.rootEpoch();
+  }
+  if (result.Result == SUPLA_SUPLAN_RESULT_OK) {
+    SUPLA_LOG_INFO(
+        "SupLAN SERVER identity accepted: device=%" PRId32 ", channels=%d, "
+        "rootEpoch=%" PRIu32,
+        static_cast<int32_t>(snapshot->DeviceId), snapshot->ChannelCount,
+        static_cast<uint32_t>(result.RootEpoch));
+    for (auto ch = Supla::Channel::Begin(); ch; ch = ch->next()) {
+      uint32_t id = 0;
+      if (serverIdentityState.reverse(ch->getChannelNumber(), &id)) {
+        SUPLA_LOG_INFO("SupLAN SERVER channel identity: number=%d, id=%" PRIu32,
+                       ch->getChannelNumber(), id);
+      }
+    }
+  }
+#endif  // ARDUINO_ARCH_AVR
+  if (srpc_ds_async_suplan_device_identities_result(srpc, &result) > 0) {
+    SUPLA_LOG_INFO(
+        "SupLAN SERVER identity result sent: result=%u, rootEpoch=%" PRIu32,
+        static_cast<unsigned>(result.Result),
+        static_cast<uint32_t>(result.RootEpoch));
+  }
+}
+
 void Supla::Protocol::SuplaSrpc::onDeviceSyncDone() {
   if (!isRegisteredAndReady()) {
     SUPLA_LOG_WARNING("Received DEVICE_SYNC_DONE before registration");
     return;
   }
 
+#ifndef ARDUINO_ARCH_AVR
+  // Server finished its configuration stream. ChannelConfig validation and
+  // device-originated uploads do not delay this notification. Identity keeps
+  // its independent durable migration barriers.
+  const bool wasSyncComplete = serverIdentityState.serverSyncComplete();
+  serverIdentityState.syncDone();
+  const bool syncBecameReady =
+      !wasSyncComplete && serverIdentityState.serverSyncComplete();
+  for (auto layer = Supla::Protocol::ProtocolLayer::first(); layer;
+               layer = layer->next()) {
+    if (layer->getSdc() != sdc) continue;
+    layer->suplanIdentityChanged();
+    if (syncBecameReady) {
+      if (auto manager = layer->remoteChannels())
+        manager->retryDeferredConsumers();
+    }
+  }
+#endif  // !ARDUINO_ARCH_AVR
   deviceSyncDoneReceived = true;
-  SUPLA_LOG_DEBUG("Received DEVICE_SYNC_DONE");
+#ifndef ARDUINO_ARCH_AVR
+  SUPLA_LOG_INFO("Received DEVICE_SYNC_DONE: identitySyncComplete=%u, "
+                 "identityTransition=%u",
+                 serverIdentityState.serverSyncComplete() ? 1u : 0u,
+                 serverIdentityState.identityTransition() ? 1u : 0u);
+#else
+  SUPLA_LOG_INFO("Received DEVICE_SYNC_DONE");
+#endif  // !ARDUINO_ARCH_AVR
 }
 
 void Supla::Protocol::SuplaSrpc::setActivityTimeout(
@@ -2022,141 +2516,134 @@ void Supla::Protocol::SuplaSrpc::scheduleReconnect(uint32_t now) {
 }
 
 #ifndef ARDUINO_ARCH_AVR
+struct Supla::Protocol::SuplaSrpc::Discovery {
+  enum Phase { Connecting, Reading } phase = Connecting;
+  Supla::Client *client = nullptr;
+  uint32_t started = 0;
+  uint32_t readStarted = 0;
+  size_t used = 0;
+  char response[512] = {};
+  char email[SUPLA_EMAIL_MAXSIZE] = {};
+  ~Discovery() {
+    if (client) client->stop();
+    delete client;
+  }
+};
+
+void Supla::Protocol::SuplaSrpc::cancelAutodiscover() {
+  delete discovery;
+  discovery = nullptr;
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
 bool Supla::Protocol::SuplaSrpc::autodiscover(uint32_t now) {
-  autodiscoverRetryCounter++;
-  if (autodiscoverRetryCounter > 4) {
-    if (autodiscoverRetryCounter == 5) {
-      SUPLA_LOG_WARNING("Autodiscover failed too many times. Giving up");
-    }
-    autodiscoverRetryCounter = 6;
-    return false;
-  }
-
-  // Try to get server from AD
-  SUPLA_LOG_INFO("Supla server name not set. Trying to get it from AD");
-  // fetch json from https://autodiscover.supla.org/users/email@host
   const char server[] = "iot.autodiscover.supla.org";
-  auto adClient = createNetworkClient();
-  if (adClient == nullptr) {
-    SUPLA_LOG_ERROR("Failed to create autodiscovery network client");
+  auto fail = [&]() {
+    if (autodiscoverRetryCounter < 6) ++autodiscoverRetryCounter;
+    cancelAutodiscover();
     waitForIterate = 1000;
+    lastIterateTime = now;
     return false;
+  };
+  if (discovery && strcmp(discovery->email, RegisterDevice::getEmail()))
+    cancelAutodiscover();
+  if (!discovery) {
+    if (autodiscoverRetryCounter >= 4) return false;
+    SUPLA_LOG_INFO("Supla server name not set. Trying to get it from AD");
+    discovery = new (std::nothrow) Discovery;
+    if (!discovery) return fail();
+    discovery->started = now;
+    snprintf(discovery->email, sizeof(discovery->email), "%s",
+             RegisterDevice::getEmail());
+    discovery->client = createNetworkClient();
+    if (!discovery->client) {
+      SUPLA_LOG_ERROR("Failed to create autodiscovery network client");
+      return fail();
+    }
+    discovery->client->setSSLEnabled(true);
+    discovery->client->setCACert(::suplaCACert);
   }
-  adClient->setSSLEnabled(true);
-  adClient->setCACert(::suplaCACert);
-
-  if (1 == adClient->connect(server, 443)) {
-    adClient->write("GET /users/");
-    const char *email = Supla::RegisterDevice::getEmail();
+  if (now - discovery->started >= 20000) return fail();
+  auto ad = discovery->client;
+  if (discovery->phase != Discovery::Connecting &&
+      supLanTlsRequired(sdc) && !ad->isSecure()) return fail();
+  if (discovery->phase == Discovery::Connecting) {
+    const auto result = ad->connectStep(server, 443);
+    if (result == Client::ConnectResult::Pending) return false;
+    if (result != Client::ConnectResult::Connected ||
+        (supLanTlsRequired(sdc) && !ad->isSecure())) return fail();
+    auto writeText = [&](const char *text) {
+      const size_t size = strlen(text);
+      return ad->write(text, size) == size;
+    };
+    if (!writeText("GET /users/")) return fail();
+    const char *email = discovery->email;
     while (*email) {
       char part[17] = {};
-      size_t len = strnlen(email, sizeof(part) - 1);
-      memcpy(part, email, len);
+      const size_t size = strnlen(email, sizeof(part) - 1);
+      memcpy(part, email, size);
       char encoded[3 * (sizeof(part) - 1) + 1] = {};
-      int encodedLen = urlEncode(part, encoded, sizeof(encoded));
-      adClient->write(encoded, encodedLen);
-      email += len;
+      const int length = urlEncode(part, encoded, sizeof(encoded));
+      if (ad->write(encoded, length) != static_cast<size_t>(length))
+        return fail();
+      email += size;
     }
-    adClient->write(" HTTP/1.1\r\n");
-    adClient->write("Host: ");
-    adClient->write(server);
-    adClient->write("\r\n");
-#define HTTP_AGENT_SIZE 100
-    char httpAgent[HTTP_AGENT_SIZE] = {};
-    Supla::RegisterDevice::generateHttpAgent(httpAgent, HTTP_AGENT_SIZE);
-
-    adClient->write("User-Agent: ");
-    adClient->write(httpAgent);
-    adClient->write("\r\n");
-    adClient->write("Accept: application/json\r\n");
+    char agent[100] = {};
+    RegisterDevice::generateHttpAgent(agent, sizeof(agent));
     char guid[SUPLA_GUID_SIZE * 2 + 1] = {};
-    generateHexString(Supla::RegisterDevice::getGUID(), guid, SUPLA_GUID_SIZE);
-    adClient->write("X-GUID: ");
-    adClient->write(guid);
-    adClient->write("\r\n");
-    adClient->write("Connection: close\r\n\r\n");
-
-    char buf[512] = {};
-    char *bufPos = buf;
-    int timeout = 3000;
-
-    bool dataReady = false;
-    do {
-      int len = adClient->read(bufPos, sizeof(buf) - 1 - (bufPos - buf));
-      if (len > 0) {
-        SUPLA_LOG_DEBUG("Data read: %d", len);
-        bufPos += len;
-        *bufPos = 0;
-      }
-      delay(1);
-      timeout--;
-      if (timeout == 0) {
-        break;
-      }
-    } while (adClient->connected() && (bufPos - buf) < 512);
-
-    adClient->stop();
-    delete adClient;
-    adClient = nullptr;
-
-    SUPLA_LOG_DEBUG("Data: %s", buf);
-
-    // get http return code from string
-    if (strncmp(buf, "HTTP/1.1 404", 12) == 0) {
-      SUPLA_LOG_DEBUG("HTTP/1.1 404 not found");
-      autodiscoverRetryCounter = 6;
-      addLastStateAdError(buf);
-      return false;
-    }
-
-    if (strncmp(buf, "HTTP/1.1 200", 12) != 0) {
-      SUPLA_LOG_DEBUG("HTTP/1.1 200 not found");
-      addLastStateAdError(buf);
-      return false;
-    }
-
-    const char serverKey[] = "\"server\":\"";
-
-    char *serverName = strstr(buf, serverKey);
-    if (serverName != nullptr) {
-      serverName += sizeof(serverKey) - 1;
-      char *serverEnd = strchr(serverName, '\"');
-      if (serverEnd != nullptr) {
-        *serverEnd = 0;
-        Supla::RegisterDevice::setServerName(serverName);
-        dataReady = true;
-        char tmp[sizeof("AD got server: ") + SUPLA_SERVER_NAME_MAXSIZE - 1] =
-            {};
-        snprintf(tmp, sizeof(tmp), "AD got server: %s", serverName);
-        sdc->addLastStateLog(tmp);
-        auto cfg = Supla::Storage::ConfigInstance();
-        if (cfg) {
-          cfg->setSuplaServer(serverName);
-          cfg->saveWithDelay(1000);
-          // reload config to initialize certificates etc.
-          onLoadConfig();
-        }
-      }
-    }
-
-    if (!dataReady) {
-      SUPLA_LOG_DEBUG("Supla server name not found from AD");
-      waitForIterate = 1000;
-      return false;
-    }
-
-  } else {
-    SUPLA_LOG_DEBUG("AD connection failed");
-    adClient->stop();
-    delete adClient;
-    adClient = nullptr;
-    waitForIterate = 1000;
+    generateHexString(RegisterDevice::getGUID(), guid, SUPLA_GUID_SIZE);
+    if (!writeText(" HTTP/1.1\r\nHost: ") || !writeText(server) ||
+        !writeText("\r\nUser-Agent: ") || !writeText(agent) ||
+        !writeText("\r\nAccept: application/json\r\nX-GUID: ") ||
+        !writeText(guid) || !writeText("\r\nConnection: close\r\n\r\n"))
+      return fail();
+    discovery->phase = Discovery::Reading;
+    discovery->readStarted = now;
     return false;
   }
-
+  const size_t room = sizeof(discovery->response) - 1 - discovery->used;
+  if (room) {
+    const int count = ad->read(discovery->response + discovery->used, room);
+    if (count > 0) {
+      discovery->used += count;
+      discovery->response[discovery->used] = 0;
+    }
+  }
+  if (ad->connected() && room && now - discovery->readStarted < 3000)
+    return false;
+  auto response = discovery->response;
+  if (!strncmp(response, "HTTP/1.1 404", 12)) {
+    autodiscoverRetryCounter = 6;
+    addLastStateAdError(response);
+    return fail();
+  }
+  if (strncmp(response, "HTTP/1.1 200", 12)) {
+    addLastStateAdError(response);
+    return fail();
+  }
+  auto name = strstr(response, "\"server\":\"");
+  if (!name) return fail();
+  name += sizeof("\"server\":\"") - 1;
+  auto end = strchr(name, '"');
+  if (!end || end == name ||
+      static_cast<size_t>(end - name) >= SUPLA_SERVER_NAME_MAXSIZE)
+    return fail();
+  *end = 0;
+  char serverName[SUPLA_SERVER_NAME_MAXSIZE] = {};
+  snprintf(serverName, sizeof(serverName), "%s", name);
+  cancelAutodiscover();
+  RegisterDevice::setServerName(serverName);
+  char message[SUPLA_SERVER_NAME_MAXSIZE + 16] = {};
+  snprintf(message, sizeof(message), "AD got server: %s", serverName);
+  sdc->addLastStateLog(message);
+  auto cfg = Storage::ConfigInstance();
+  if (cfg) {
+    cfg->setSuplaServerFromDiscovery(serverName);
+    cfg->saveWithDelay(1000);
+    onLoadConfig();
+  }
   lastIterateTime = now;
   return true;
 }
@@ -2164,6 +2651,21 @@ bool Supla::Protocol::SuplaSrpc::autodiscover(uint32_t now) {
 
 bool Supla::Protocol::SuplaSrpc::iterate(uint32_t _millis) {
   if (!isEnabled()) {
+    cancelPendingConnection();
+    return false;
+  }
+
+  // rr_id is sender-local. A timed-out anonymous reply cannot safely be
+  // assigned to another request on this connection. Close outside callbacks;
+  // normal bootstrap reevaluates demand, leaving LAN authorization intact.
+  // Another layer can enqueue after the loop's _millis was sampled.
+  const uint32_t ensureNow =
+      (ensureResponsePending || shareResponsePending) ? millis() : _millis;
+  if ((ensureResponsePending && ensureNow - ensureRequestStartedMs >= 10000) ||
+      (shareResponsePending && ensureNow - shareRequestStartedMs >= 10000)) {
+    SUPLA_LOG_WARNING("ENSURE response timeout; reconnecting SRPC");
+    disconnect();
+    scheduleReconnect(ensureNow);
     return false;
   }
 
@@ -2183,6 +2685,8 @@ bool Supla::Protocol::SuplaSrpc::iterate(uint32_t _millis) {
   }
 
 #ifndef ARDUINO_ARCH_AVR
+  if (discovery && !Supla::RegisterDevice::isServerNameEmpty())
+    cancelAutodiscover();
   if (Supla::RegisterDevice::isServerNameEmpty() &&
       !Supla::RegisterDevice::isEmailEmpty() && !autodiscover(_millis)) {
     return false;
@@ -2201,9 +2705,21 @@ bool Supla::Protocol::SuplaSrpc::iterate(uint32_t _millis) {
     waitForIterate = 1000;
     return false;
   }
+  // Reject unsafe configuration before connecting, or an already open
+  // plaintext client before any SRPC packet is processed.
+  if (supLanTlsRequired(sdc) &&
+      (!tlsConfigured() ||
+       (client->connected() && !client->isSecure()))) {
+    sdc->status(STATUS_SERVER_DISCONNECTED,
+                F("SupLAN requires TLS connection"),
+                true);
+    disconnect();
+    scheduleReconnect(_millis);
+    return false;
+  }
   // Establish connection with Supla server
   if (!client->connected()) {
-    deinitializeSrpc();
+    if (!connectionPending) deinitializeSrpc();
     if (registered != 0) {
       sdc->uptime.setConnectionLostCause(
           SUPLA_LASTCONNECTIONRESETCAUSE_SERVER_CONNECTION_LOST);
@@ -2230,12 +2746,24 @@ bool Supla::Protocol::SuplaSrpc::iterate(uint32_t _millis) {
         port = 2015;
       }
     }
-    int result = client->connect(Supla::RegisterDevice::getServerName(), port);
+    if (supLanTlsRequired(sdc)) client->setSSLEnabled(true);
+    const auto step = client->connectStep(
+        Supla::RegisterDevice::getServerName(), port);
+    connectionPending = step == Supla::Client::ConnectResult::Pending;
+    if (connectionPending) return false;
+    const int result = step == Supla::Client::ConnectResult::Connected ? 1 : 0;
+    if (result == 1 && supLanTlsRequired(sdc) && !client->isSecure()) {
+      sdc->status(STATUS_SERVER_DISCONNECTED,
+                  F("SupLAN requires TLS connection"), true);
+      disconnect();
+      scheduleReconnect(millis());
+      return false;
+    }
     if (1 == result) {
       sdc->uptime.resetConnectionUptime();
       connectionFailCounter = 0;
       //      lastConnectionResetCounter = 0;
-      SUPLA_LOG_INFO("Connected to Supla Server");
+      SUPLA_LOG_INFO("SUPLA: connected");
       initializeSrpc();
     } else {
       if (!firstConnectionAttempt) {
@@ -2246,7 +2774,9 @@ bool Supla::Protocol::SuplaSrpc::iterate(uint32_t _millis) {
                       result,
                       Supla::RegisterDevice::getServerName());
       disconnect();
-      scheduleReconnect(_millis);
+      // connect() may block longer than the backoff. Start the pause after
+      // the attempt finishes, not at the outer iterate's sampled timestamp.
+      scheduleReconnect(millis());
       firstConnectionAttempt = false;
       connectionFailCounter++;
       if (connectionFailCounter % 6 == 0) {
@@ -2255,6 +2785,15 @@ bool Supla::Protocol::SuplaSrpc::iterate(uint32_t _millis) {
       return false;
     }
   }
+
+#ifndef ARDUINO_ARCH_AVR
+  if (serverIdentityState.registrationInvalidated()) {
+    SUPLA_LOG_WARNING("Channel removal/renumbering invalidated registration");
+    disconnect();
+    scheduleReconnect(_millis);
+    return false;
+  }
+#endif  // !ARDUINO_ARCH_AVR
 
   char srpcIterateResult = srpc_iterate_device(srpc);
 
@@ -2278,37 +2817,79 @@ bool Supla::Protocol::SuplaSrpc::iterate(uint32_t _millis) {
     return false;
   }
 
+  // Recheck after SRPC callbacks, immediately before registration enqueue.
+  if (registered == 0 && supLanTlsRequired(sdc) &&
+      (!client || !client->isSecure())) {
+    sdc->status(STATUS_SERVER_DISCONNECTED,
+                F("SupLAN requires TLS connection"), true);
+    disconnect();
+    scheduleReconnect(_millis);
+    return false;
+  }
   if (registered == 0) {
     // Perform registration if we are not yet registered
     registered = -1;
-    sdc->status(STATUS_REGISTER_IN_PROGRESS, F("Register in progress"));
     auto *registerHeader = Supla::RegisterDevice::getRegDevHeaderPtr();
-    if (Supla::RegisterDevice::isSleepingDeviceEnabled() &&
-        effectiveSrpcVersion(version) >= 29) {
+#ifdef ARDUINO_ARCH_AVR
+    registerHeader->Flags &= ~SUPLA_DEVICE_FLAG_SUPLAN_SUPPORTED;
+#else
+    if (effectiveSrpcVersion(version) >= SUPLA_SUPLAN_MIN_PROTO_VERSION &&
+        serverIdentityState.capable() &&
+        Supla::Device::hasSupLanServerStack(sdc)) {
+      registerHeader->Flags |= SUPLA_DEVICE_FLAG_SUPLAN_SUPPORTED |
+                               SUPLA_DEVICE_FLAG_SYNC_DONE_SUPPORTED;
+    } else {
+      registerHeader->Flags &= ~SUPLA_DEVICE_FLAG_SUPLAN_SUPPORTED;
+    }
+    // Identity/config synchronization support does not require a D2D stack.
+    if (effectiveSrpcVersion(version) >= kSyncDoneMinProtoVersion &&
+        serverIdentityState.capable())
       registerHeader->Flags |= SUPLA_DEVICE_FLAG_SYNC_DONE_SUPPORTED;
-    } else if (effectiveSrpcVersion(version) < 29) {
+#endif  // ARDUINO_ARCH_AVR
+    if (Supla::RegisterDevice::isSleepingDeviceEnabled() &&
+        effectiveSrpcVersion(version) >= kSyncDoneMinProtoVersion) {
+      registerHeader->Flags |= SUPLA_DEVICE_FLAG_SYNC_DONE_SUPPORTED;
+    } else if (effectiveSrpcVersion(version) < kSyncDoneMinProtoVersion) {
       registerHeader->Flags &= ~SUPLA_DEVICE_FLAG_SYNC_DONE_SUPPORTED;
     }
     SUPLA_LOG_INFO(
-        "Registering device: wire_proto=%u, ManufacturerID=%d, ProductID=%d, "
-        "Flags=0x%" PRIX32 ", channels=%u",
+        "SUPLA: registering, wire_proto=%u, MfrId=%d, ProdId=%d, "
+        "Flags=0x%" PRIX32 ", ChCount=%u",
         static_cast<unsigned int>(effectiveSrpcVersion(version)),
         static_cast<int>(registerHeader->ManufacturerID),
         static_cast<int>(registerHeader->ProductID),
         static_cast<uint32_t>(registerHeader->Flags),
         static_cast<unsigned int>(registerHeader->channel_count));
+#ifndef ARDUINO_ARCH_AVR
+    if (!serverIdentityState.registrationStarted()) {
+      disconnect();
+      scheduleReconnect(_millis);
+      return false;
+    }
+#endif  // !ARDUINO_ARCH_AVR
+    Supla::LogIndent registrationIndent;
+    sdc->status(STATUS_REGISTER_IN_PROGRESS, F("Register in progress"));
+    Supla::Notification::OnRegistrationStarted();
     if (version <= 24) {
       if (!srpc_ds_async_registerdevice_in_chunks(
               srpc,
               registerHeader,
+#ifdef ARDUINO_ARCH_AVR
               Supla::RegisterDevice::getChannelPtr_D)) {
+#else
+              Supla::Device::ServerIdentity::registrationChannel_D)) {
+#endif  // ARDUINO_ARCH_AVR
         SUPLA_LOG_WARNING("Fatal SRPC failure!");
       }
     } else {
       if (!srpc_ds_async_registerdevice_in_chunks_g(
               srpc,
               registerHeader,
+#ifdef ARDUINO_ARCH_AVR
               Supla::RegisterDevice::getChannelPtr_E)) {
+#else
+              Supla::Device::ServerIdentity::registrationChannel_E)) {
+#endif  // ARDUINO_ARCH_AVR
         SUPLA_LOG_WARNING("Fatal SRPC failure!");
       }
     }
@@ -2393,7 +2974,19 @@ void Supla::Protocol::SuplaSrpc::addLastStateAdError(char *buf) {
   }
 }
 
+void Supla::Protocol::SuplaSrpc::cancelPendingConnection() {
+  if (connectionPending && client) client->stop();
+  connectionPending = false;
+#ifndef ARDUINO_ARCH_AVR
+  cancelAutodiscover();
+#endif
+}
+
 void Supla::Protocol::SuplaSrpc::disconnect() {
+  connectionPending = false;
+#ifndef ARDUINO_ARCH_AVR
+  cancelAutodiscover();
+#endif
   versionErrorDisconnectPending = false;
   if (!isEnabled()) {
     return;
@@ -2416,11 +3009,28 @@ void Supla::Protocol::SuplaSrpc::updateLastSentTime() {
 }
 
 void Supla::Protocol::SuplaSrpc::setServerPort(int value) {
+  if (port != value && client) {
+    cancelPendingConnection();
+    if (client->connected()) disconnect();
+  }
   port = value;
 }
 
 void Supla::Protocol::SuplaSrpc::setVersion(int value) {
   version = value;
+  if (effectiveSrpcVersion(version) < SUPLA_SUPLAN_MIN_PROTO_VERSION) {
+    Supla::RegisterDevice::removeFlags(SUPLA_DEVICE_FLAG_SUPLAN_SUPPORTED);
+  }
+  if (effectiveSrpcVersion(version) < kSyncDoneMinProtoVersion) {
+    Supla::RegisterDevice::removeFlags(SUPLA_DEVICE_FLAG_SYNC_DONE_SUPPORTED);
+  }
+}
+
+bool Supla::Protocol::SuplaSrpc::supportsSrpcCall(
+    unsigned _supla_int_t callId) const {
+  // A newer Server packet can carry a call supported by an older Device.
+  return effectiveSrpcVersion(version) >=
+      srpc_call_min_version_required(srpc, callId);
 }
 
 bool Supla::Protocol::SuplaSrpc::hasWriteFailure() const {
@@ -2457,6 +3067,10 @@ void Supla::Protocol::SuplaSrpc::onGetUserLocaltimeResult(
 
 bool Supla::Protocol::SuplaSrpc::isNetworkRestartRequested() {
   return requestNetworkRestart;
+}
+
+bool Supla::Protocol::SuplaSrpc::isConnected() const {
+  return client != nullptr && client->connected();
 }
 
 uint32_t Supla::Protocol::SuplaSrpc::getConnectionFailTime() {
@@ -2535,9 +3149,16 @@ uint32_t Supla::Protocol::SuplaSrpc::getActivityTimeout() {
 }
 
 bool Supla::Protocol::SuplaSrpc::isUpdatePending() {
+  bool syncPending = !deviceSyncDoneReceived;
+#ifndef ARDUINO_ARCH_AVR
+  // Receiving SYNC_DONE does not imply that the identity/fence commit
+  // succeeded. SupLAN must remain awake until both barriers complete.
+  syncPending = syncPending ||
+      (supLanTlsRequired(sdc) && !serverIdentityState.serverSyncComplete());
+#endif
   if (Supla::RegisterDevice::isSleepingDeviceEnabled() &&
-      effectiveSrpcVersion(version) >= 29 &&
-      (!deviceSyncDoneReceived || !calCfgResultPending.empty())) {
+      effectiveSrpcVersion(version) >= kSyncDoneMinProtoVersion &&
+      (syncPending || !calCfgResultPending.empty())) {
     return true;
   }
 
@@ -2550,7 +3171,9 @@ bool Supla::Protocol::SuplaSrpc::isUpdatePending() {
 }
 
 bool Supla::Protocol::SuplaSrpc::isRegisteredAndReady() {
-  return registered == 1;
+  return registered == 1 &&
+      (!supLanTlsRequired(sdc) ||
+       (client && tlsConfigured() && client->isSecure()));
 }
 
 void Supla::Protocol::SuplaSrpc::sendActionTrigger(uint8_t channelNumber,
@@ -2652,10 +3275,31 @@ bool Supla::Protocol::SuplaSrpc::setChannelConfig(uint8_t channelNumber,
   if (!isRegisteredAndReady()) {
     return false;
   }
+#ifndef ARDUINO_ARCH_AVR
+  if (serverIdentityState.scopeFenced() ||
+      (supLanTlsRequired(sdc) &&
+       !serverIdentityState.acceptedForRegistration())) return false;
+#endif
   if ((size != 0 && channelConfig == nullptr) ||
       (size == 0 && channelConfig != nullptr) || (size < 0) ||
       (size > SUPLA_CHANNEL_CONFIG_MAXSIZE)) {
     return false;
+  }
+
+  // Older servers accept only the four-byte AT action bitmap. Never mark a
+  // non-default v29 temporary-unlock configuration as sent to such a server.
+  if (effectiveSrpcVersion(version) < kTemporaryUnlockMinProtoVersion &&
+      channelFunction == SUPLA_CHANNELFNC_ACTIONTRIGGER &&
+      configType == SUPLA_CONFIG_TYPE_DEFAULT &&
+      size == sizeof(TChannelConfig_ActionTrigger)) {
+    TChannelConfig_ActionTrigger atConfig = {};
+    memcpy(&atConfig, channelConfig, sizeof(atConfig));
+    if (atConfig.TemporaryUnlockDurationSec ||
+        atConfig.TemporaryUnlockSensorEdge ||
+        atConfig.TemporaryUnlockSensorChannelId) {
+      return false;
+    }
+    size = sizeof(atConfig.ActiveActions);
   }
 
   TSDS_SetChannelConfig request = {};
@@ -2702,7 +3346,6 @@ bool Supla::Protocol::SuplaSrpc::setInitialCaption(uint8_t channelNumber,
 
 void Supla::Protocol::SuplaSrpc::handleDeviceConfig(
     TSDS_SetDeviceConfig *request) {
-  SUPLA_LOG_INFO("Received new device config");
   if (remoteDeviceConfig == nullptr) {
     remoteDeviceConfig = new Supla::Device::RemoteDeviceConfig(
         !setDeviceConfigReceivedAfterRegistration);
@@ -2714,9 +3357,12 @@ void Supla::Protocol::SuplaSrpc::handleDeviceConfig(
     {
       TSDS_SetDeviceConfigResult result = {};
       result.Result = remoteDeviceConfig->getResultCode();
-      SUPLA_LOG_INFO("Sending device config result %s (%d)",
-                     configResultToCStr(result.Result),
-                     result.Result);
+      if (result.Result == SUPLA_CONFIG_RESULT_TRUE) {
+        SUPLA_LOG_INFO("Device config processed: OK");
+      } else {
+        SUPLA_LOG_WARNING("Device config rejected: %s (%d)",
+                          configResultToCStr(result.Result), result.Result);
+      }
       srpc_ds_async_set_device_config_result(srpc, &result);
     }
 
@@ -2778,6 +3424,8 @@ const char *Supla::Protocol::SuplaSrpc::configResultToCStr(int result) {
       return "FUNCTION_NOT_SUPPORTED";
     case SUPLA_CONFIG_RESULT_LOCAL_CONFIG_DISABLED:
       return "LOCAL_CONFIG_DISABLED";
+    case SUPLA_CONFIG_RESULT_NOT_ALLOWED:
+      return "NOT_ALLOWED";
     default:
       return "UNKNOWN";
   }
@@ -2825,10 +3473,6 @@ void Supla::Protocol::SuplaSrpc::sendRemainingTimeValue(uint8_t channelNumber,
   timerState->TargetValue[0] = state;
   timerState->RemainingTimeMs = timeMs;
 
-  SUPLA_LOG_DEBUG("SRPC sending: remaining time %d, channel %d, state %d",
-                  timeMs,
-                  channelNumber,
-                  state);
   srpc_ds_async_channel_extendedvalue_changed(srpc, channelNumber, value);
   delete value;
 }
@@ -2863,10 +3507,6 @@ void Supla::Protocol::SuplaSrpc::sendRemainingTimeValue(
     timerState->RemainingTimeS = remainingTime;
   }
 
-  SUPLA_LOG_DEBUG("SRPC sending: remaining time %d %s, channel %d",
-                  remainingTime,
-                  useSecondsInsteadOfMs ? "s" : "ms",
-                  channelNumber);
   srpc_ds_async_channel_extendedvalue_changed(srpc, channelNumber, value);
   delete value;
 }
@@ -3091,7 +3731,6 @@ void Supla::Protocol::SuplaSrpc::initializeSrpc() {
 
   writeFailure = false;
   deviceSyncDoneReceived = false;
-  SUPLA_LOG_INFO("Initializing SRPC (requested proto: %d)", version);
   TsrpcParams srpcParams;
   srpc_params_init(&srpcParams);
   srpcParams.data_read = &Supla::dataRead;
@@ -3107,13 +3746,22 @@ void Supla::Protocol::SuplaSrpc::initializeSrpc() {
 
   // Set Supla protocol interface version
   srpc_set_proto_version(srpc, version);
-  SUPLA_LOG_INFO("SRPC wire proto: %u (supported range: %u..%u)",
+  SUPLA_LOG_DEBUG("SRPC: requested=%d, wire=%u, supported=%u..%u",
+                 version,
                  static_cast<unsigned int>(effectiveSrpcVersion(version)),
                  static_cast<unsigned int>(SUPLA_PROTO_VERSION_MIN),
                  static_cast<unsigned int>(SUPLA_PROTO_VERSION));
 }
 
 void Supla::Protocol::SuplaSrpc::deinitializeSrpc() {
+#ifndef ARDUINO_ARCH_AVR
+  if (serverStream) serverStream->disconnected();
+  shareResponsePending = false;
+  ensureResponsePending = false;
+  discardShareResponse = false;
+  discardEnsureResponse = false;
+  serverIdentityState.disconnected();
+#endif  // !ARDUINO_ARCH_AVR
   versionErrorDisconnectPending = false;
   calCfgResultPending.clearAll();
   if (srpc) {
@@ -3128,3 +3776,110 @@ void Supla::Protocol::SuplaSrpc::setChannelConflictResolver(
     Supla::Device::ChannelConflictResolver *resolver) {
   channelConflictResolver = resolver;
 }
+
+bool Supla::Protocol::SuplaSrpc::ensureResourceShare(
+    const TDS_SuplaEnsureResourceShare &request) {
+#ifndef ARDUINO_ARCH_AVR
+  if (!client || !client->isSecure()) return false;
+  if (effectiveSrpcVersion(version) < SUPLA_SUPLAN_MIN_PROTO_VERSION ||
+      !serverIdentityState.capable() ||
+      !isRegisteredAndReady() || !serverIdentityState.serverSyncComplete() ||
+      shareResponsePending) return false;
+  auto wire = request;
+  const auto id = srpc_ds_async_ensure_suplan_resource_share(srpc, &wire);
+  if (id > 0) {
+    shareResponsePending = true;
+    discardShareResponse = false;
+    shareRequestStartedMs = millis();
+  }
+  return id > 0;
+#else
+  (void)request;
+  return false;
+#endif
+}
+bool Supla::Protocol::SuplaSrpc::acceptShareResult() {
+  if (!shareResponsePending || !client || !client->isSecure()) return false;
+  const bool accept = !discardShareResponse &&
+      millis() - shareRequestStartedMs < 10000;
+  shareResponsePending = false;
+  discardShareResponse = false;
+  return accept;
+}
+
+bool Supla::Protocol::SuplaSrpc::ensureResourceAccess(
+    const TDS_SuplaEnsureResourceAccess &request) {
+#ifndef ARDUINO_ARCH_AVR
+  if (!client || !client->isSecure()) return false;
+  if (effectiveSrpcVersion(version) < SUPLA_SUPLAN_MIN_PROTO_VERSION ||
+      !serverIdentityState.capable() ||
+      !isRegisteredAndReady() || !serverIdentityState.serverSyncComplete() ||
+      (request.DeliveryMode != SUPLA_RESOURCE_DELIVERY_SUPLAN_PEER &&
+       request.DeliveryMode != SUPLA_RESOURCE_DELIVERY_SERVER_STREAM) ||
+      (request.DeliveryMode == SUPLA_RESOURCE_DELIVERY_SERVER_STREAM &&
+       (!serverStreamReady() ||
+        request.Resource.ResourceType != SUPLA_SUPLAN_RESOURCE_TYPE_CHANNEL ||
+        request.Resource.ResourceId <= 0 ||
+        request.Permissions != SUPLA_SUPLAN_PERMISSION_READ)) ||
+      (request.Flags & ~SUPLA_SUPLAN_ENSURE_ACCESS_FLAG_ALLOW_APPROVAL) ||
+      ensureResponsePending) return false;
+  auto wire = request;
+  const auto requestId =
+      srpc_ds_async_ensure_suplan_resource_access(srpc, &wire);
+  if (requestId > 0) {
+    ensureResponsePending = true;
+    discardEnsureResponse = false;
+    ensureRequestStartedMs = millis();
+  }
+  return requestId > 0;
+#else
+  (void)request;
+  return false;
+#endif
+}
+
+bool Supla::Protocol::SuplaSrpc::acceptEnsureResult() {
+  if (!ensureResponsePending || !client || !client->isSecure()) return false;
+  const bool accept = !discardEnsureResponse &&
+      millis() - ensureRequestStartedMs < 10000;
+  ensureResponsePending = false;
+  discardEnsureResponse = false;
+  return accept;
+}
+
+#ifndef ARDUINO_ARCH_AVR
+bool Supla::Protocol::SuplaSrpc::serverStreamReady() {
+  return srpc && isConnected() &&
+      effectiveSrpcVersion(version) >= SUPLA_SUPLAN_MIN_PROTO_VERSION &&
+      isRegisteredAndReady() && serverIdentityState.capable() &&
+      serverIdentityState.serverSyncComplete() &&
+      Supla::Device::hasSupLanServerStack(sdc);
+}
+bool Supla::Protocol::SuplaSrpc::prepareServerStream(
+    Device::RemoteChannelManager *manager) {
+  if (!manager || !serverStreamReady()) return false;
+  if (serverStream && !serverStream->attached()) {
+    delete serverStream;
+    serverStream = nullptr;
+  }
+  if (serverStream && !serverStream->attachedTo(manager)) return false;
+  if (!serverStream) {
+    serverStream =
+        new (std::nothrow) Device::ServerStreamBackend(manager, this);
+    if (!serverStream) return false;
+    if (!manager->registerBackend(RemoteDelivery::ServerStream, serverStream)) {
+      delete serverStream;
+      serverStream = nullptr;
+      return false;
+    }
+  }
+  return manager->supports(RemoteDelivery::ServerStream);
+}
+bool Supla::Protocol::SuplaSrpc::onRemoteChannelState(
+    const TSD_SuplaRemoteChannelState *state) {
+  return state && serverStream && serverStream->receive(*state, millis());
+}
+size_t Supla::Protocol::SuplaSrpc::serverStreamAllocatedBytes() const {
+  return serverStream ? serverStream->allocatedBytes() : 0;
+}
+#endif

@@ -36,6 +36,50 @@ class ActionHandlerMock : public Supla::ActionHandler {
 
 using ::testing::ElementsAreArray;
 
+TEST_F(ChannelTestsFixture, ShadingValuesDoNotProduceRelayDiagnostics) {
+  Supla::Channel channel;
+  channel.setType(SUPLA_CHANNELTYPE_RELAY);
+  for (auto function : {SUPLA_BIT_FUNC_CONTROLLINGTHEROLLERSHUTTER,
+                        SUPLA_BIT_FUNC_CONTROLLINGTHEFACADEBLIND,
+                        SUPLA_BIT_FUNC_CONTROLLINGTHEROOFWINDOW,
+                        SUPLA_BIT_FUNC_TERRACE_AWNING,
+                        SUPLA_BIT_FUNC_ROLLER_GARAGE_DOOR,
+                        SUPLA_BIT_FUNC_CURTAIN,
+                        SUPLA_BIT_FUNC_PROJECTOR_SCREEN,
+                        SUPLA_BIT_FUNC_VERTICAL_BLIND}) {
+    SCOPED_TRACE(function);
+    channel.setFuncList(function);
+    channel.clearValue();
+    TDSC_FacadeBlindValue shading = {};
+    shading.position = -1;
+    shading.tilt = -1;
+    shading.flags = RS_VALUE_FLAG_TILT_IS_SET;
+    supla_test_clear_last_log();
+    ASSERT_TRUE(channel.setNewValue(reinterpret_cast<const char *>(&shading)));
+    EXPECT_STREQ(supla_test_get_last_log(), "");
+    channel.sendUpdate();
+    EXPECT_STREQ(supla_test_get_last_log(), "");
+    EXPECT_EQ(memcmp(channel.getValuePtr(), &shading, sizeof(shading)), 0);
+  }
+}
+
+TEST_F(ChannelTestsFixture, PlainRelayLogsValueOnceOnUpdate) {
+  Supla::Channel channel;
+  channel.setType(SUPLA_CHANNELTYPE_RELAY);
+  channel.setFuncList(SUPLA_BIT_FUNC_POWERSWITCH);
+  char rawValue[SUPLA_CHANNELVALUE_SIZE] = {};
+  auto *relay = reinterpret_cast<TRelayChannel_Value *>(rawValue);
+  relay->hi = 1;
+  relay->RelayMode = SUPLA_RELAY_MODE_FORCED_ON;
+  relay->flags = SUPLA_RELAY_FLAG_WEEKLY_SCHEDULE_ENABLED;
+  supla_test_clear_last_log();
+  ASSERT_TRUE(channel.setNewValue(rawValue));
+  EXPECT_STREQ(supla_test_get_last_log(), "");
+  channel.sendUpdate();
+  EXPECT_THAT(supla_test_get_last_log(), testing::HasSubstr(
+      "relay update: value=1 mode=3"));
+}
+
 TEST_F(ChannelTestsFixture, ClearValueClearsPayloadAndValidity) {
   Supla::Channel channel;
   int8_t rawValue[SUPLA_CHANNELVALUE_SIZE] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -523,6 +567,22 @@ TEST_F(ChannelTestsFixture, BoolChannelWithLocalActions) {
   ch1.setNewValue(true);  // nothing should be called on mocks
 }
 
+TEST_F(ChannelTestsFixture, RelayWeeklyScheduleFlagRunsLocalActionsOnChange) {
+  Supla::Channel channel;
+  channel.setType(SUPLA_CHANNELTYPE_RELAY);
+  ActionHandlerMock mock;
+  ::testing::InSequence seq;
+  EXPECT_CALL(mock, handleAction(Supla::ON_WEEKLY_SCHEDULE_ENABLED, 1));
+  EXPECT_CALL(mock, handleAction(Supla::ON_WEEKLY_SCHEDULE_DISABLED, 2));
+  channel.addAction(1, mock, Supla::ON_WEEKLY_SCHEDULE_ENABLED);
+  channel.addAction(2, mock, Supla::ON_WEEKLY_SCHEDULE_DISABLED);
+
+  channel.setRelayWeeklyScheduleEnabled(true);
+  channel.setRelayWeeklyScheduleEnabled(true);  // no change, no event
+  channel.setRelayWeeklyScheduleEnabled(false);
+  channel.setRelayWeeklyScheduleEnabled(false);  // no change, no event
+}
+
 TEST_F(ChannelTestsFixture, Int32ChannelWithLocalActions) {
   Supla::Channel ch1;
 
@@ -624,17 +684,17 @@ TEST_F(ChannelTestsFixture, DoubleValueLogPreservesNegativeFractionSign) {
   supla_test_clear_last_log();
   channel.setNewValue(-0.23);
   EXPECT_STREQ(supla_test_get_last_log(),
-               "Channel(0) value changed to -0.23");
+               "Channel[0] value changed to -0.23");
 
   supla_test_clear_last_log();
   channel.setNewValue(0.23);
   EXPECT_STREQ(supla_test_get_last_log(),
-               "Channel(0) value changed to 0.23");
+               "Channel[0] value changed to 0.23");
 
   supla_test_clear_last_log();
   channel.setNewValue(-12.34);
   EXPECT_STREQ(supla_test_get_last_log(),
-               "Channel(0) value changed to -12.34");
+               "Channel[0] value changed to -12.34");
 
   supla_log_set_level(oldLogLevel);
 }

@@ -3,6 +3,9 @@
 `extras/tools/check_class_sizes.py` compiles a generated probe with the AVR
 Mega, ESP8266, ESP32, or host compiler. The probe contains `static_assert`
 checks for the classes listed in `extras/tools/class_size_budgets.json`.
+A missing platform limit excludes that class from the platform probe. SupLAN
+classes are excluded on AVR, where SupLAN is not supported or compiled. Other
+AVR class-size checks remain enabled.
 
 Run the fast host check with:
 
@@ -41,9 +44,9 @@ particle, container, temperature-drop, virtual, and multi-DS sensors.
 Individual third-party driver wrappers are intentionally not all listed
 separately; their common sensor base is guarded here.
 
-All generated sketches and target build directories are placed below
-`/tmp/codex` and removed when the check finishes. A budget is an upper bound
-for the complete `sizeof(T)` on that architecture; it includes padding and
+All generated sketches and target build directories are placed in the
+system temporary directory (respecting `TMPDIR`) and removed when the check
+finishes. A budget is an upper bound for the complete `sizeof(T)` on that architecture; it includes padding and
 virtual bases, not just the fields added by a change.
 
 This guard measures object/RAM layout only. It does not claim a limit for
@@ -54,3 +57,52 @@ corresponding target build.
 When a deliberate change needs more room, measure and review the target build
 first, then update only the affected architecture entries in the JSON file.
 Adding a new long-lived core class should include a corresponding entry.
+
+`Supla::SupLan::Runtime` scales with the SupLAN profile. Its retry, deferred
+and per-pass receive capacities derive from `SUPLAN_PROFILE` in
+`src/suplan/suplan_config.h` and can still be overridden per macro. The
+constrained profile (ESP8266 and the host default) keeps 2 retry slots and 4
+deferred events. Standard (the ESP32 default) holds 4 and 8, Large 12 and 16,
+so one Destination reads several Sources in parallel. Measured with host `g++`
+without test hooks: Constrained 4992 B (unchanged), Standard 6784 → 7168 B,
+Large 12672 → 14240 B; `esp32:esp32:esp32wrover` Standard 6800 → 7152 B.
+
+Binding reconciliation keeps fixed revision counters and uses the existing
+padding for peer/channel lookup hints. Remote consumer lookups use a bounded
+filter (four bits per consumer, at least eight bytes) and two slot hints.
+For the ESP32-C3 Box profile (400 bindings, 400 consumers, 200 resources),
+compiler `sizeof` measurements are 16784 → 16816 B for
+`ResourceBindingManager` and 19080 → 19300 B for `RemoteResourceManager`.
+The latter includes 16 B for identity, topology and admission guards on the
+dependency sweep, shared by all HVACs rather than retained per reference.
+Together with the four-byte aggregator revision this adds 256 B of static
+metadata. This excludes optional profiling and is not a runtime heap measure.
+
+With `SUPLAN_READ_PROFILING_ENABLED=1`, `SupLAN crypto` reports call counts and
+average/maximum wall time in milliseconds for peer material and session key
+derivation. `SupLAN handshake` reports INIT/ACCEPT handler times, failed pending
+slot admissions, and the peak retry occupancy sampled at iteration end. Handler
+times include nested key derivation and sends; do not add them to crypto times.
+The counters reset with each existing ten-second READ profiling window and
+add 72 B to `Runtime` only when READ profiling is enabled.
+
+Channel handles traverse the stable registry linearly, falling back to an
+owner-token lookup only after callback-driven registry mutation. The registry
+revision adds one shared 4-byte static counter. ESP32-C3 compiler probes show
+no per-object growth: `ChannelHandle` remains 56 B. ACL revalidation uses the existing
+PeerTable change event; retries and interests do not add permission caches.
+
+The RAM representation follow-up preserves those capacities and the wire and
+storage formats. For the Box definitions above (32 peers, 200 resources,
+400 consumers, 400 bindings, 40 bindings per peer and 64 runtime interests),
+ESP32-C3 compiler probes measure `RemoteResourceManager` 19300 -> 16900 B,
+`ServerAssociations` 2268 -> 1736 B and `Runtime` 11216 -> 10960 B without
+profiling (12592 -> 12336 B with READ profiling). The combined reduction is
+3188 B. Consumers now own stable resource slots instead of duplicate ChannelIds
+(12 -> 8 B); a resource is freed only after its last consumer is removed.
+Channel cache slots omit the constant CHANNEL type (64 -> 60 B), runtime
+interests retain their resource type in a reordered 12 B record instead of
+16 B, and association validation uses the existing normalized ACL without a
+second wire-entry array. No new allocation, generation table or reference
+counter is introduced. These are object sizes, not measured firmware heap or
+stack peaks.

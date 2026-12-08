@@ -9,137 +9,22 @@
 #include "littlefs_config.h"
 
 #include <LittleFS.h>
-#include <stdint.h>
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
+#include <dirent.h>
+#include <errno.h>
+#include <esp_littlefs.h>
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <supla/log_wrapper.h>
 #include <supla/storage/key_value.h>
 
-// Weak hooks fulfilled by z2s_little_fs.cpp so Supla and Z2S share saveMutex
-// and respect Z2S_endLittleFs(true) shutdown state, while remaining link-safe
-// if compiled in a non-Z2S sketch.
-bool Z2S_lockFs(uint32_t timeout_ms) __attribute__((weak));
-void Z2S_unlockFs() __attribute__((weak));
-
 namespace Supla {
-const char ConfigFileName[]       = "/supla-dev.cfg";
+const char ConfigFileName[] = "/supla-dev.cfg";
 const char BackupConfigFileName[] = "/supla-dev.cfg.bak";
-const char CustomCAFileName[]     = "/custom_ca.pem";
-const char MqttCAFileName[]       = "/mqtt_ca.pem";
+const char CustomCAFileName[] = "/custom_ca.pem";
+const char MqttCAFileName[] = "/mqtt_ca.pem";
 };  // namespace Supla
-
-namespace {
-
-static constexpr size_t   SUPLA_FS_PATH_MAX         = 96;
-static constexpr uint32_t SUPLA_FS_MUTEX_TIMEOUT_MS = 2000;
-
-// Allow auto-format at most once during early boot init() on a blank chip.
-static bool s_supla_allow_initial_format = true;
-
-class SuplaFsGuard {
- public:
-  explicit SuplaFsGuard(uint32_t timeout_ms = SUPLA_FS_MUTEX_TIMEOUT_MS) {
-    if (Z2S_lockFs) {
-      locked_     = Z2S_lockFs(timeout_ms);
-      used_mutex_ = locked_;
-    } else {
-      locked_     = true;
-      used_mutex_ = false;
-    }
-  }
-
-  ~SuplaFsGuard() {
-    if (used_mutex_ && Z2S_unlockFs) {
-      Z2S_unlockFs();
-    }
-  }
-
-  bool locked() const { return locked_; }
-
-  SuplaFsGuard(const SuplaFsGuard&)            = delete;
-  SuplaFsGuard& operator=(const SuplaFsGuard&) = delete;
-
- private:
-  bool locked_     = false;
-  bool used_mutex_ = false;
-};
-
-static bool atomicRenameLocked(const char* srcPath, const char* dstPath) {
-  if (!LittleFS.exists(srcPath)) {
-    return false;
-  }
-
-  if (LittleFS.rename(srcPath, dstPath)) {
-    return true;
-  }
-
-  if (LittleFS.exists(dstPath)) {
-    if (!LittleFS.remove(dstPath)) {
-      return false;
-    }
-    return LittleFS.rename(srcPath, dstPath);
-  }
-
-  return false;
-}
-
-static bool atomicWriteFileLocked(const char* dstPath,
-                                  const uint8_t* data,
-                                  size_t dataSize,
-                                  const char* backupPath = nullptr) {
-  if (!dstPath || (dataSize > 0 && !data)) {
-    return false;
-  }
-
-  char tmpPath[SUPLA_FS_PATH_MAX] = {};
-  int n = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", dstPath);
-  if (n < 0 || static_cast<size_t>(n) >= sizeof(tmpPath)) {
-    SUPLA_LOG_ERROR("LittleFsConfig: temp path truncated for \"%s\"", dstPath);
-    return false;
-  }
-
-  File tmp = LittleFS.open(tmpPath, "w");
-  if (!tmp) {
-    SUPLA_LOG_ERROR("LittleFsConfig: failed to open temp file \"%s\"", tmpPath);
-    return false;
-  }
-
-  size_t written = 0;
-  if (dataSize > 0) {
-    written = tmp.write(data, dataSize);
-  }
-  tmp.flush();
-  tmp.close();
-
-  if (written != dataSize) {
-    SUPLA_LOG_ERROR("LittleFsConfig: short write for \"%s\" (%u/%u B)",
-                    dstPath,
-                    static_cast<unsigned>(written),
-                    static_cast<unsigned>(dataSize));
-    LittleFS.remove(tmpPath);
-    return false;
-  }
-
-  if (backupPath && LittleFS.exists(dstPath)) {
-    if (!atomicRenameLocked(dstPath, backupPath)) {
-      SUPLA_LOG_WARNING("LittleFsConfig: failed to rotate \"%s\" to \"%s\"",
-                        dstPath,
-                        backupPath);
-    }
-  }
-
-  if (!atomicRenameLocked(tmpPath, dstPath)) {
-    SUPLA_LOG_ERROR("LittleFsConfig: failed to promote \"%s\" to \"%s\"",
-                    tmpPath,
-                    dstPath);
-    LittleFS.remove(tmpPath);
-    return false;
-  }
-
-  return true;
-}
-
-}  // namespace
 
 #define BIG_BLOG_SIZE_TO_BE_STORED_IN_FILE 32
 
@@ -162,20 +47,9 @@ bool Supla::LittleFsConfig::init() {
     return false;
   }
 
-  SuplaFsGuard guard;
-  if (!guard.locked()) {
-    SUPLA_LOG_ERROR("LittleFsConfig: mutex timeout in init()");
+  if (!initLittleFs(true)) {
     initResult = false;
     return false;
-  }
-
-  if (!initLittleFs()) {
-    initResult = false;
-    return false;
-  }
-
-  if (buf == nullptr) {
-    buf = new uint8_t[configMaxSize];
   }
 
   auto files = {ConfigFileName, BackupConfigFileName};
@@ -198,6 +72,7 @@ bool Supla::LittleFsConfig::init() {
         continue;
       }
 
+      uint8_t* buf = new uint8_t[configMaxSize];
       if (buf == nullptr) {
         SUPLA_LOG_ERROR("LittleFsConfig: failed to allocate memory");
         cfg.close();
@@ -211,11 +86,13 @@ bool Supla::LittleFsConfig::init() {
         SUPLA_LOG_DEBUG("LittleFsConfig: read bytes %d, while file is %d bytes",
                         bytesRead,
                         fileSize);
+        delete[] buf;
         continue;
       }
 
       SUPLA_LOG_DEBUG("LittleFsConfig: initializing storage from file...");
       initResult = initFromMemory(buf, fileSize);
+      delete[] buf;
       SUPLA_LOG_DEBUG("LittleFsConfig: init result %s",
                       initResult ? "success" : "failure");
 
@@ -228,47 +105,50 @@ bool Supla::LittleFsConfig::init() {
       SUPLA_LOG_DEBUG("LittleFsConfig:: config file \"%s\" missing", file);
     }
   }
-
   return initResult;
 }
 
-void Supla::LittleFsConfig::commit() {
+bool Supla::LittleFsConfig::commit() {
+  uint8_t* buf = new uint8_t[configMaxSize];
   if (buf == nullptr) {
     SUPLA_LOG_ERROR("LittleFsConfig: failed to allocate memory");
-    return;
+    return false;
   }
 
   memset(buf, 0, configMaxSize);
+
   size_t dataSize = serializeToMemory(buf, configMaxSize);
 
-  SuplaFsGuard guard;
-  if (!guard.locked()) {
-    SUPLA_LOG_ERROR("LittleFsConfig: mutex timeout in commit()");
-    return;
+  if (dataSize == SIZE_MAX || !initLittleFs(false)) {
+    delete[] buf;
+    return false;
   }
 
-  if (!initLittleFs()) {
-    return;
-  }
+  auto files = {ConfigFileName, BackupConfigFileName};
 
-  SUPLA_LOG_DEBUG("LittleFsConfig: committing %u bytes atomically",
-                  static_cast<unsigned>(dataSize));
+  for (auto file : files) {
+    SUPLA_LOG_DEBUG("LittleFsConfig: writing to file \"%s\"", file);
+    File cfg = LittleFS.open(file, "w");
+    if (!cfg) {
+      SUPLA_LOG_ERROR(
+          "LittleFsConfig: failed to open config file \"%s\" for write", file);
+      delete[] buf;
+      return false;
+    }
 
-  // Write to .tmp first, then rotate previous primary -> .bak, then promote .tmp -> primary.
-  if (!atomicWriteFileLocked(
-          ConfigFileName, buf, dataSize, BackupConfigFileName)) {
-    return;
+    size_t written = cfg.write(buf, dataSize);
+    cfg.close();
+    if (written != dataSize) {
+      delete[] buf;
+      return false;
+    }
   }
-
-  // Ensure backup file also exists after the very first commit on a fresh chip.
-  if (!LittleFS.exists(BackupConfigFileName)) {
-    atomicWriteFileLocked(BackupConfigFileName, buf, dataSize, nullptr);
-  }
+  delete[] buf;
+  return true;
 }
 
 bool Supla::LittleFsConfig::getCustomCA(char* customCA, int maxSize) {
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
+  if (!initLittleFs(false)) {
     return false;
   }
 
@@ -288,8 +168,8 @@ bool Supla::LittleFsConfig::getCustomCA(char* customCA, int maxSize) {
     }
 
     int bytesRead = file.read(reinterpret_cast<uint8_t*>(customCA), fileSize);
-    file.close();
 
+    file.close();
     if (bytesRead != fileSize) {
       SUPLA_LOG_DEBUG("LittleFsConfig: read bytes %d, while file is %d bytes",
                       bytesRead,
@@ -301,13 +181,11 @@ bool Supla::LittleFsConfig::getCustomCA(char* customCA, int maxSize) {
   } else {
     SUPLA_LOG_DEBUG("LittleFsConfig:: custom ca file missing");
   }
-
   return true;
 }
 
 int Supla::LittleFsConfig::getCustomCASize() {
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
+  if (!initLittleFs(false)) {
     return 0;
   }
 
@@ -315,36 +193,37 @@ int Supla::LittleFsConfig::getCustomCASize() {
     File file = LittleFS.open(CustomCAFileName, "r");
     if (!file) {
       SUPLA_LOG_ERROR("LittleFsConfig: failed to open custom CA file");
-      return 0;
+      return false;
     }
 
     int fileSize = file.size();
+
     file.close();
     return fileSize;
   }
-
   return 0;
 }
 
 bool Supla::LittleFsConfig::setCustomCA(const char* customCA) {
-  if (customCA == nullptr) {
-    return false;
-  }
-
   size_t dataSize = strlen(customCA);
 
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
+  if (!initLittleFs(false)) {
     return false;
   }
 
-  return atomicWriteFileLocked(
-      CustomCAFileName, reinterpret_cast<const uint8_t*>(customCA), dataSize);
+  File file = LittleFS.open(CustomCAFileName, "w");
+  if (!file) {
+    SUPLA_LOG_ERROR("LittleFsConfig: failed to open custom CA file for write");
+    return false;
+  }
+
+  file.write(reinterpret_cast<const uint8_t*>(customCA), dataSize);
+  file.close();
+  return true;
 }
 
 bool Supla::LittleFsConfig::getMqttCA(char* mqttCA, int maxSize) {
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
+  if (!initLittleFs(false)) {
     return false;
   }
 
@@ -367,7 +246,6 @@ bool Supla::LittleFsConfig::getMqttCA(char* mqttCA, int maxSize) {
 
   int bytesRead = file.read(reinterpret_cast<uint8_t*>(mqttCA), fileSize);
   file.close();
-
   if (bytesRead != fileSize) {
     return false;
   }
@@ -376,8 +254,7 @@ bool Supla::LittleFsConfig::getMqttCA(char* mqttCA, int maxSize) {
 }
 
 int Supla::LittleFsConfig::getMqttCASize() {
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
+  if (!initLittleFs(false)) {
     return 0;
   }
 
@@ -391,88 +268,90 @@ int Supla::LittleFsConfig::getMqttCASize() {
       SUPLA_LOG_ERROR("LittleFsConfig: failed to open MQTT CA file");
     }
   }
-
   return fileSize;
 }
 
 bool Supla::LittleFsConfig::setMqttCA(const char* mqttCA) {
-  if (mqttCA == nullptr) {
+  if (mqttCA == nullptr || !initLittleFs(false)) {
     return false;
   }
 
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
+  File file = LittleFS.open(MqttCAFileName, "w");
+  if (!file) {
+    SUPLA_LOG_ERROR("LittleFsConfig: failed to open MQTT CA file for write");
     return false;
   }
 
   size_t dataSize = strlen(mqttCA);
-  return atomicWriteFileLocked(
-      MqttCAFileName, reinterpret_cast<const uint8_t*>(mqttCA), dataSize);
+  size_t bytesWritten = file.write(
+      reinterpret_cast<const uint8_t*>(mqttCA), dataSize);
+  file.close();
+  return bytesWritten == dataSize;
 }
 
-bool Supla::LittleFsConfig::initLittleFs() {
-  bool result = LittleFS.begin(false);
-  if (!result) {
-    if (s_supla_allow_initial_format) {
-      SUPLA_LOG_WARNING(
-          "LittleFsConfig: initial mount failed - formatting partition");
-      if (LittleFS.format()) {
-        result = LittleFS.begin(false);
-      }
-      if (!result) {
-        SUPLA_LOG_ERROR(
-            "LittleFsConfig: failed to mount and to format partition");
-      }
-    } else {
+bool Supla::LittleFsConfig::initLittleFs(bool allowFormat) {
+#if defined(ARDUINO_ARCH_ESP8266) || \
+    (defined(SUPLA_TEST) && !defined(ARDUINO_ARCH_ESP32) && !defined(ESP32))
+  // ESP8266 rejects setConfig only when already mounted (the config type
+  // below is fixed). Reuse that mount, including one owned by the application.
+  // Before mounting, disable the core's implicit autoformat policy.
+  if (!LittleFS.setConfig(LittleFSConfig(false))) return true;
+#elif defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
+  if (esp_littlefs_mounted("spiffs")) return true;
+#endif
+  bool result = LittleFS.begin();
+  if (!result && allowFormat) {
+    SUPLA_LOG_WARNING("LittleFsConfig: formatting partition");
+    LittleFS.format();
+    result = LittleFS.begin();
+    if (!result) {
       SUPLA_LOG_ERROR(
-          "LittleFsConfig: mount failed (runtime auto-format disabled)");
+          "LittleFsConfig: failed to mount and to format partition");
     }
   }
 
-  s_supla_allow_initial_format = false;
   return result;
 }
 
 void Supla::LittleFsConfig::removeAll() {
+  (void)removeAllChecked();
+}
+bool Supla::LittleFsConfig::removeAllChecked() {
   SUPLA_LOG_DEBUG("LittleFsConfig remove all called");
 
-  {
-    SuplaFsGuard guard;
-    if (guard.locked() && initLittleFs()) {
-      LittleFS.remove(CustomCAFileName);
-      LittleFS.remove(MqttCAFileName);
-
-      File suplaDir = LittleFS.open("/supla", "r");
-      if (suplaDir && suplaDir.isDirectory()) {
-        File file = suplaDir.openNextFile();
-        while (file) {
-          bool isDir = file.isDirectory();
-          char path[200] = {};
-          if (!isDir) {
-            SUPLA_LOG_DEBUG("LittleFsConfig: removing file /supla/%s",
-                            file.name());
-            snprintf(path, sizeof(path), "/supla/%s", file.name());
-          }
-          file.close();
-
-          if (!isDir && path[0] != '\0') {
-            if (!LittleFS.remove(path)) {
-              SUPLA_LOG_ERROR("LittleFsConfig: failed to remove file");
-            }
-          }
-          file = suplaDir.openNextFile();
-        }
-        suplaDir.close();
-      } else {
-        if (suplaDir) {
-          suplaDir.close();
-        }
-        SUPLA_LOG_DEBUG("LittleFsConfig: failed to open supla directory");
-      }
-    }
+  if (!initLittleFs(false)) {
+    return false;
   }
+  bool removed = true;
+  if (LittleFS.exists(CustomCAFileName))
+    removed = LittleFS.remove(CustomCAFileName) && removed;
+  if (LittleFS.exists(MqttCAFileName))
+    removed = LittleFS.remove(MqttCAFileName) && removed;
 
-  Supla::KeyValue::removeAll();
+  File suplaDir = LittleFS.open("/supla", "r");
+  if (suplaDir && suplaDir.isDirectory()) {
+    File file = suplaDir.openNextFile();
+    while (file) {
+      if (!file.isDirectory()) {
+        SUPLA_LOG_DEBUG("LittleFsConfig: removing file /supla/%s", file.name());
+        char path[200] = {};
+        snprintf(path, sizeof(path), "/supla/%s", file.name());
+        file.close();
+        if (!LittleFS.remove(path)) {
+          SUPLA_LOG_ERROR("LittleFsConfig: failed to remove file");
+          removed = false;
+        }
+      }
+      file = suplaDir.openNextFile();
+    }
+  } else {
+    SUPLA_LOG_DEBUG("LittleFsConfig: failed to open supla directory");
+    if (LittleFS.exists("/supla")) removed = false;
+  }
+  suplaDir.close();
+
+  removeAllMemory();
+  return removed && commit();
 }
 
 bool Supla::LittleFsConfig::setBlob(const char* key,
@@ -482,38 +361,40 @@ bool Supla::LittleFsConfig::setBlob(const char* key,
     return false;
   }
 
-  char filename[SUPLA_FS_PATH_MAX] = {};
-  int n = snprintf(filename, sizeof(filename), "/supla/%s", key);
-  if (n < 0 || static_cast<size_t>(n) >= sizeof(filename)) {
-    SUPLA_LOG_ERROR("LittleFsConfig: blob key path too long \"%s\"", key);
-    return false;
-  }
-
   if (blobSize < BIG_BLOG_SIZE_TO_BE_STORED_IN_FILE) {
-    bool result = Supla::KeyValue::setBlob(key, value, blobSize);
-    if (result) {
-      SuplaFsGuard guard;
-      if (guard.locked() && initLittleFs() && LittleFS.exists(filename)) {
-        LittleFS.remove(filename);
-      }
+    if (!initLittleFs(false)) return false;
+    if (!Supla::KeyValue::setBlob(key, value, blobSize)) {
+      return false;
     }
-    return result;
+    char filename[50] = {};
+    snprintf(filename, sizeof(filename), "/supla/%s", key);
+    if (LittleFS.exists(filename) && !LittleFS.remove(filename)) {
+      return false;
+    }
+    return true;
   }
 
   Supla::KeyValue::eraseKey(key);
   SUPLA_LOG_DEBUG("LittleFS: writing file %s", key);
-
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
+  if (!initLittleFs(false)) {
     return false;
   }
 
-  if (!LittleFS.exists("/supla")) {
-    LittleFS.mkdir("/supla");
+  LittleFS.mkdir("/supla");
+
+  char filename[50] = {};
+  snprintf(filename, sizeof(filename), "/supla/%s", key);
+  File file = LittleFS.open(filename, "w");
+  if (!file) {
+    SUPLA_LOG_ERROR("LittleFsConfig: failed to open blob file \"%s\" for write",
+                    key);
+    return false;
   }
 
-  return atomicWriteFileLocked(
-      filename, reinterpret_cast<const uint8_t*>(value), blobSize);
+  size_t written = file.write(
+      reinterpret_cast<const uint8_t*>(value), blobSize);
+  file.close();
+  return written == blobSize;
 }
 
 bool Supla::LittleFsConfig::getBlob(const char* key,
@@ -532,28 +413,21 @@ bool Supla::LittleFsConfig::getBlob(const char* key,
         key, value, static_cast<size_t>(keyValueBlobSize));
   }
 
-  char filename[SUPLA_FS_PATH_MAX] = {};
-  int n = snprintf(filename, sizeof(filename), "/supla/%s", key);
-  if (n < 0 || static_cast<size_t>(n) >= sizeof(filename)) {
+  if (!initLittleFs(false)) {
     return false;
   }
 
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
-    return false;
-  }
-
+  char filename[50] = {};
+  snprintf(filename, sizeof(filename), "/supla/%s", key);
   if (!LittleFS.exists(filename)) {
     return false;
   }
-
   File file = LittleFS.open(filename, "r");
   if (!file) {
     SUPLA_LOG_ERROR("LittleFsConfig: failed to open blob file \"%s\" for read",
                     key);
     return false;
   }
-
   size_t fileSize = file.size();
   if (fileSize > blobSize) {
     SUPLA_LOG_ERROR("LittleFsConfig: blob file does not fit in buffer");
@@ -562,6 +436,7 @@ bool Supla::LittleFsConfig::getBlob(const char* key,
   }
 
   int bytesRead = file.read(reinterpret_cast<uint8_t*>(value), fileSize);
+
   file.close();
   return (bytesRead < 0) ? false : static_cast<size_t>(bytesRead) == fileSize;
 }
@@ -576,56 +451,158 @@ int Supla::LittleFsConfig::getBlobSize(const char* key) {
     return keyValueBlobSize;
   }
 
-  char filename[SUPLA_FS_PATH_MAX] = {};
-  int n = snprintf(filename, sizeof(filename), "/supla/%s", key);
-  if (n < 0 || static_cast<size_t>(n) >= sizeof(filename)) {
+  if (!initLittleFs(false)) {
     return -1;
   }
 
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
-    return -1;
-  }
-
-  if (!LittleFS.exists(filename)) {
-    return -1;
-  }
-
+  char filename[50] = {};
+  snprintf(filename, sizeof(filename), "/supla/%s", key);
   File file = LittleFS.open(filename, "r");
   if (!file) {
     SUPLA_LOG_DEBUG(
         "LittleFsConfig: failed to open blob file \"%s\", blob not found", key);
     return -1;
   }
-
   int fileSize = file.size();
+
   file.close();
   return fileSize;
 }
 
 bool Supla::LittleFsConfig::eraseKey(const char* key) {
-  if (key == nullptr) {
+  if (key == nullptr || !key[0]) {
     return false;
   }
 
-  bool removed = Supla::KeyValue::eraseKey(key);
+  if (!Supla::KeyValue::eraseKey(key)) return false;
 
-  char filename[SUPLA_FS_PATH_MAX] = {};
-  int n = snprintf(filename, sizeof(filename), "/supla/%s", key);
-  if (n < 0 || static_cast<size_t>(n) >= sizeof(filename)) {
-    return removed;
+  if (!initLittleFs(false)) {
+    return false;
   }
 
-  SuplaFsGuard guard;
-  if (!guard.locked() || !initLittleFs()) {
-    return removed;
+  char filename[50] = {};
+  snprintf(filename, sizeof(filename), "/supla/%s", key);
+  if (LittleFS.exists(filename)) {
+    if (!LittleFS.remove(filename)) {
+      return false;
+    }
   }
+  return true;
+}
 
-  if (LittleFS.exists(filename) && LittleFS.remove(filename)) {
-    removed = true;
+
+namespace {
+#if (defined(ARDUINO_ARCH_ESP8266) || defined(ESP8266)) && !defined(SUPLA_TEST)
+// Form the inherited member pointer where protected access is allowed, then
+// invoke it on the real implementation. No derived implementation is created
+// and the mounted filesystem is neither copied nor downcast to this helper.
+class NativeLittleFsImplAccess : public littlefs_impl::LittleFSImpl {
+ public:
+  static lfs_t *native(littlefs_impl::LittleFSImpl &impl) {
+    auto getter = &NativeLittleFsImplAccess::getFS;
+    return (impl.*getter)();
   }
+};
 
-  return removed;
+// FS is safely copied as a shared view of the existing mounted backend. This
+// exposes its protected implementation accessor without a downcast of FS to
+// an object of a different derived type or a second filesystem instance.
+class NativeLittleFsView : public fs::FS {
+ public:
+  NativeLittleFsView() : fs::FS(LittleFS) {}
+  lfs_t *native() {
+    auto impl = getImpl();
+    if (!impl) return nullptr;
+    return NativeLittleFsImplAccess::native(
+        *static_cast<littlefs_impl::LittleFSImpl *>(impl.get()));
+  }
+};
+#endif
+
+// Directory metadata only: opening each value would conflate a failed file
+// open with EOF in Arduino's openNextFile(). Native iterators expose errors.
+template <typename Visitor>
+Supla::ConfigIterationResult visitStoredFiles(Visitor visit) {
+  using Result = Supla::ConfigIterationResult;
+#if defined(SUPLA_TEST) || defined(ARDUINO_ARCH_ESP8266) || defined(ESP8266)
+#ifdef SUPLA_TEST
+  auto native = LittleFS.native();
+#else
+  NativeLittleFsView view;
+  auto native = view.native();
+#endif
+  if (!native) return Result::ERROR;
+  lfs_dir_t directory = {};
+  int error = lfs_dir_open(native, &directory, "/supla");
+  if (error == LFS_ERR_NOENT) return Result::COMPLETED;
+  if (error < 0) return Result::ERROR;
+  auto result = Result::COMPLETED;
+  lfs_info info = {};
+  while ((error = lfs_dir_read(native, &directory, &info)) > 0) {
+    if (info.type == LFS_TYPE_DIR) continue;
+    if (info.type != LFS_TYPE_REG) {
+      result = Result::ERROR;
+      break;
+    }
+    result = visit(info.name);
+    if (result != Result::COMPLETED) break;
+  }
+  if (error < 0) result = Result::ERROR;
+  if (lfs_dir_close(native, &directory) < 0) result = Result::ERROR;
+  return result;
+#elif defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
+  const char *base = LittleFS.mountpoint();
+  if (!base || !*base) return Result::ERROR;
+  char path[128];
+  const int length = snprintf(path, sizeof(path), "%s/supla", base);
+  if (length < 0 || static_cast<size_t>(length) >= sizeof(path))
+    return Result::ERROR;
+  DIR *directory = opendir(path);
+  if (!directory) return errno == ENOENT ? Result::COMPLETED : Result::ERROR;
+  auto result = Result::COMPLETED;
+  for (;;) {
+    errno = 0;
+    auto entry = readdir(directory);
+    if (!entry) {
+      if (errno) result = Result::ERROR;
+      break;
+    }
+    if (entry->d_type == DT_DIR) continue;
+    if (entry->d_type != DT_REG) {
+      result = Result::ERROR;
+      break;
+    }
+    result = visit(entry->d_name);
+    if (result != Result::COMPLETED) break;
+  }
+  if (closedir(directory)) result = Result::ERROR;
+  return result;
+#else
+  // An unchecked Arduino iterator cannot promise a complete inventory.
+  (void)visit;
+  return Result::UNSUPPORTED;
+#endif
+}
+}  // namespace
+
+Supla::ConfigIterationResult Supla::LittleFsConfig::forEachKey(
+    const char *filter, ConfigKeyCallback callback, void *context) {
+  const auto memory = KeyValue::forEachKey(filter, callback, context);
+  if (memory != ConfigIterationResult::COMPLETED) return memory;
+  // Enumeration is read-only: a mount failure must never format storage.
+  if (!initLittleFs(false)) return ConfigIterationResult::ERROR;
+  const auto result = visitStoredFiles([&](const char *name) {
+    if (!name || !*name || strlen(name) >= SUPLA_CONFIG_MAX_KEY_SIZE)
+      return ConfigIterationResult::ERROR;
+    auto entry = find(name);
+    const bool shadowed = entry &&
+        entry->getValueType() != ConfigValueType::UNKNOWN;
+    if (!shadowed && strstr(name, filter) &&
+        !callback(name, ConfigValueType::BLOB, context))
+      return ConfigIterationResult::STOPPED;
+    return ConfigIterationResult::COMPLETED;
+  });
+  return result;
 }
 
 #endif  // !defined(ARDUINO_ARCH_AVR)

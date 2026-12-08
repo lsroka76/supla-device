@@ -11,8 +11,10 @@ namespace Supla {
 
 class AtChannel : public Channel {
  public:
+  AtChannel();
   void sendUpdate() override;
   void pushAction(uint32_t action);
+  void emitAction(uint32_t action, bool publishToServer);
   void activateAction(uint32_t action);
   uint32_t popAction();
   void setRelatedChannel(uint8_t channelNumber);
@@ -22,10 +24,15 @@ class AtChannel : public Channel {
   }
   void setDisablesLocalOperation(uint32_t actions);
   void setButtonMode(uint8_t mode);
+  void setButtonModeAndTemporaryUnlock(uint8_t mode, bool active);
   uint8_t getButtonMode() const;
+  TActionTriggerProperties getActionTriggerProperties() const {
+    return actionTriggerProperties;
+  }
   void setWeeklyScheduleEnabled(bool enabled);
   bool isWeeklyScheduleEnabled() const;
   void enableValueUpdates();
+  void setTemporaryUnlockActive(bool active);
 
  protected:
   void setActionTriggerProperties(const TActionTriggerProperties &properties);

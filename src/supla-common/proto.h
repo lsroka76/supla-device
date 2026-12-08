@@ -117,8 +117,9 @@ extern char sproto_tag[SUPLA_TAG_SIZE];
 // CS  - client -> server
 // SC  - server -> client
 
-#define SUPLA_PROTO_VERSION 29
+#define SUPLA_PROTO_VERSION 30
 #define SUPLA_PROTO_VERSION_MIN 1
+#define SUPLA_SUPLAN_MIN_PROTO_VERSION 30
 
 #if defined(ARDUINO_ARCH_AVR) || defined(ARDUINO) || defined(SUPLA_DEVICE)
 // All Arduino IDE and SuplaDevice compilations
@@ -301,6 +302,30 @@ extern char sproto_tag[SUPLA_TAG_SIZE];
 #define SUPLA_DS_CALL_SET_SUBDEVICE_DETAILS 1260              // ver. >= 25
 #define SUPLA_SD_CALL_DEVICE_SYNC_DONE 1270                   // ver. >= 29
 
+// Assign server-managed device and channel identities used by SupLAN.
+#define SUPLA_SD_CALL_SUPLAN_DEVICE_IDENTITIES 1280           // ver. >= 30
+#define SUPLA_DS_CALL_SUPLAN_DEVICE_IDENTITIES_RESULT 1290    // ver. >= 30
+
+// Configure the Source association and its resource access permissions.
+#define SUPLA_SD_CALL_SET_SUPLAN_SOURCE_ASSOCIATION 1300      // ver. >= 30
+#define SUPLA_DS_CALL_SET_SUPLAN_SOURCE_ASSOCIATION_RESULT 1310  // ver. >= 30
+
+// Configure the Destination association with its peer key and resources.
+#define SUPLA_SD_CALL_SET_SUPLAN_DESTINATION_ASSOCIATION 1320    // ver. >= 30
+#define SUPLA_DS_CALL_SET_SUPLAN_DESTINATION_ASSOCIATION_RESULT \
+  1330                                                           // ver. >= 30
+
+// Request server authorization for access to a SupLAN resource.
+#define SUPLA_DS_CALL_ENSURE_SUPLAN_RESOURCE_ACCESS 1340         // ver. >= 30
+#define SUPLA_SD_CALL_ENSURE_SUPLAN_RESOURCE_ACCESS_RESULT 1350  // ver. >= 30
+
+// Request a Source resource share with the owner of a Destination resource.
+#define SUPLA_DS_CALL_ENSURE_SUPLAN_RESOURCE_SHARE 1360         // ver. >= 30
+#define SUPLA_SD_CALL_ENSURE_SUPLAN_RESOURCE_SHARE_RESULT 1370  // ver. >= 30
+
+// Deliver a full remote Channel snapshot over the Device-to-Server connection.
+#define SUPLA_SD_CALL_REMOTE_CHANNEL_STATE 1380  // ver. >= 30
+
 #define SUPLA_RESULT_RESPONSE_TIMEOUT -8
 #define SUPLA_RESULT_CANT_CONNECT_TO_HOST -7
 #define SUPLA_RESULT_HOST_NOT_FOUND -6
@@ -359,6 +384,7 @@ extern char sproto_tag[SUPLA_TAG_SIZE];
 #define SUPLA_RESULTCODE_IDENTIFY_REQUESTED 43                    // ver. >= 25
 #define SUPLA_RESULTCODE_MALFORMED_EMAIL 44                       // ver. >= ?
 #define SUPLA_RESULTCODE_RESET_TO_FACTORY_SETTINGS 45             // ver. >= 28
+#define SUPLA_RESULTCODE_TLS_REQUIRED 46                         // ver. >= 30
 
 #define SUPLA_OAUTH_RESULTCODE_ERROR 0         // ver. >= 10
 #define SUPLA_OAUTH_RESULTCODE_SUCCESS 1       // ver. >= 10
@@ -623,6 +649,7 @@ extern char sproto_tag[SUPLA_TAG_SIZE];
 #define SUPLA_DEVICE_FLAG_CALCFG_SET_CFG_MODE_PASSWORD_SUPPORTED \
   0x10000  // ver. >= 28
 #define SUPLA_DEVICE_FLAG_SYNC_DONE_SUPPORTED 0x20000           // ver. >= 29
+#define SUPLA_DEVICE_FLAG_SUPLAN_SUPPORTED 0x80000              // ver. >= 30
 
 // BIT map definition for TDS_SuplaRegisterDevice_F::ConfigFields (64 bit)
 // type: TDeviceConfig_StatusLed
@@ -705,7 +732,166 @@ extern char sproto_tag[SUPLA_TAG_SIZE];
   0x800000000  // ver. >= 29
 #define SUPLA_CHANNEL_FLAG_RELAY_MODE_NOT_SET_SUPPORTED \
   0x1000000000  // ver. >= 29; weekly schedule no-op program
+#define SUPLA_CHANNEL_FLAG_BUTTON_TEMPORARY_UNLOCK_SUPPORTED \
+  0x2000000000  // ver. >= 29
+
+// SupLAN public v1 control-plane constants.
+
+// Authority managing peer identities and authorization: server or local.
+#define SUPLA_SUPLAN_AUTHORITY_TYPE_INVALID 0
+#define SUPLA_SUPLAN_AUTHORITY_TYPE_SERVER 1
+#define SUPLA_SUPLAN_AUTHORITY_TYPE_LOCAL 2
+
+// Namespace identifying a device, client or locally managed node.
+#define SUPLA_SUPLAN_NODE_ID_NAMESPACE_INVALID 0
+#define SUPLA_SUPLAN_NODE_ID_NAMESPACE_DEVICE_ID 1
+#define SUPLA_SUPLAN_NODE_ID_NAMESPACE_CLIENT_ID 2
+#define SUPLA_SUPLAN_NODE_ID_NAMESPACE_LOCAL_ID 3
+
+// Size in bytes of the key shared by an authorized Source/Destination pair.
+#define SUPLA_SUPLAN_PEER_KEY_SIZE 32
+
+// Kind of resource referenced by an access request or ACL entry.
+#define SUPLA_SUPLAN_RESOURCE_TYPE_INVALID 0
+#define SUPLA_SUPLAN_RESOURCE_TYPE_CHANNEL 1
+#define SUPLA_SUPLAN_RESOURCE_TYPE_DEVICE 2
+// FDEV: enable only after SERVER SubDeviceId has a globally unique identity.
+// #define SUPLA_SUPLAN_RESOURCE_TYPE_SUBDEVICE 3
+
+// ACL permission bits for reading, controlling and receiving actions.
+#define SUPLA_SUPLAN_PERMISSION_READ 0x01
+#define SUPLA_SUPLAN_PERMISSION_CONTROL 0x02
+#define SUPLA_SUPLAN_PERMISSION_ACTION 0x04
+
+// Maximum number of resource entries in an association payload.
+#define SUPLA_SUPLAN_MAX_ACL_ENTRIES 89
+
+// Ask the Source to include the peer key in its association result.
+#define SUPLA_SUPLAN_SOURCE_FLAG_RETURN_PEER_KEY 0x01
+
+// Optional approval request; does not authorize access. Zero is reconcile-only.
+#define SUPLA_SUPLAN_ENSURE_ACCESS_FLAG_ALLOW_APPROVAL 0x01
+
+// Explicit delivery mode requested by ENSURE_RESOURCE_ACCESS.
+#define SUPLA_RESOURCE_DELIVERY_INVALID 0
+#define SUPLA_RESOURCE_DELIVERY_SUPLAN_PEER 1
+#define SUPLA_RESOURCE_DELIVERY_SERVER_STREAM 2
+
+// Result codes returned by SupLAN control-plane operations.
+#define SUPLA_SUPLAN_RESULT_OK 0
+#define SUPLA_SUPLAN_RESULT_INVALID_ARGUMENT 1
+#define SUPLA_SUPLAN_RESULT_UNSUPPORTED 2
+#define SUPLA_SUPLAN_RESULT_CAPACITY_EXCEEDED 3
+#define SUPLA_SUPLAN_RESULT_PERSISTENCE_ERROR 4
+#define SUPLA_SUPLAN_RESULT_STALE_REVISION 5
+#define SUPLA_SUPLAN_RESULT_REVISION_CONFLICT 6
+#define SUPLA_SUPLAN_RESULT_STALE_GENERATION 7
+#define SUPLA_SUPLAN_RESULT_ROOT_EPOCH_MISMATCH 8
+#define SUPLA_SUPLAN_RESULT_NOT_AUTHORIZED 9
+#define SUPLA_SUPLAN_RESULT_NOT_FOUND 10
+#define SUPLA_SUPLAN_RESULT_PEER_KEY_REQUIRED 11
+
+// Authorization outcome returned for a resource access request.
+#define SUPLA_SUPLAN_ACCESS_STATUS_INVALID 0
+#define SUPLA_SUPLAN_ACCESS_STATUS_GRANTED 1
+#define SUPLA_SUPLAN_ACCESS_STATUS_PENDING_APPROVAL 2
+#define SUPLA_SUPLAN_ACCESS_STATUS_REJECTED 3
+
 #pragma pack(push, 1)
+
+typedef struct {
+  unsigned char AuthorityType;
+  unsigned _supla_int64_t AuthorityId;
+
+  unsigned char SourceNodeIdNamespace;
+  unsigned _supla_int_t SourceNodeId;
+
+  unsigned char DestinationNodeIdNamespace;
+  unsigned _supla_int_t DestinationNodeId;
+
+  unsigned _supla_int_t RootEpoch;
+  unsigned _supla_int_t PeerGeneration;
+} TSuplaSuplanPeerContext;
+
+typedef struct {
+  unsigned char ResourceType;
+  unsigned _supla_int_t ResourceId;
+} TSuplaSuplanResource;
+
+typedef struct {
+  unsigned char ResourceType;
+  unsigned _supla_int_t ResourceId;
+  unsigned char Permissions;
+} TSuplaSuplanAclEntry;
+
+typedef struct {
+  _supla_int_t DeviceId;
+  _supla_int_t ChannelCount;
+  _supla_int_t ChannelId[SUPLA_CHANNELMAXCOUNT];  // last variable in struct
+} TSD_SuplaDeviceIdentities;
+
+typedef struct {
+  unsigned char
+      Result;  // common SupLAN control-plane result enum, frozen later
+  unsigned _supla_int_t RootEpoch;
+} TDS_SuplaDeviceIdentitiesResult;
+
+typedef struct {
+  TSuplaSuplanPeerContext PeerContext;
+  unsigned _supla_int_t AclRevision;
+  unsigned char Flags;
+  unsigned _supla_int16_t AclEntryCount;
+  TSuplaSuplanAclEntry
+      Acl[SUPLA_SUPLAN_MAX_ACL_ENTRIES];  // last variable in struct
+} TSDS_SuplaSetSuplanSourceAssociation;
+
+typedef struct {
+  TSuplaSuplanPeerContext PeerContext;
+  unsigned _supla_int_t AclRevision;
+  unsigned char Result;
+  unsigned char PeerKeySize;
+  unsigned char PeerKey[SUPLA_SUPLAN_PEER_KEY_SIZE];
+} TDS_SuplaSetSuplanSourceAssociationResult;
+
+typedef struct {
+  TSuplaSuplanPeerContext PeerContext;
+  unsigned _supla_int_t AclRevision;
+  unsigned char PeerKeySize;
+  unsigned char PeerKey[SUPLA_SUPLAN_PEER_KEY_SIZE];
+  unsigned _supla_int16_t ResourceCount;
+  TSuplaSuplanAclEntry
+      Resources[SUPLA_SUPLAN_MAX_ACL_ENTRIES];  // last variable in struct
+} TSDS_SuplaSetSuplanDestinationAssociation;
+
+typedef struct {
+  TSuplaSuplanPeerContext PeerContext;
+  unsigned _supla_int_t AclRevision;
+  unsigned char Result;
+} TDS_SuplaSetSuplanDestinationAssociationResult;
+
+typedef struct {
+  TSuplaSuplanResource Resource;
+  unsigned char Permissions;
+  unsigned char DeliveryMode;  // SUPLA_RESOURCE_DELIVERY_
+  unsigned char Flags;         // Undefined bits are invalid.
+} TDS_SuplaEnsureResourceAccess;
+
+typedef struct {
+  unsigned char Result;
+  unsigned char AccessStatus;
+  unsigned char DeliveryMode;  // SUPLA_RESOURCE_DELIVERY_
+} TSD_SuplaEnsureResourceAccessResult;
+
+typedef struct {
+  TSuplaSuplanResource SourceResource;
+  TSuplaSuplanResource DestinationResource;
+  unsigned char Permissions;
+} TDS_SuplaEnsureResourceShare;
+
+typedef struct {
+  unsigned char Result;
+  _supla_int_t DestinationDeviceId;  // meaningful only when Result == OK
+} TSD_SuplaEnsureResourceShareResult;
 
 typedef struct {
   char tag[SUPLA_TAG_SIZE];
@@ -866,9 +1052,27 @@ typedef struct {
 #define SUPLA_BUTTON_MODE_CMD_SWITCH_TO_MANUAL \
   5  // Command to switch to
      // manual mode
+// Locked, but can be temporarily unlocked by the configured sensor edge
+// (TChannelConfig_ActionTrigger) or by SUPLA_BUTTON_MODE_CMD_TEMPORARY_UNLOCK.
+// While unlocked, ButtonMode still reports this mode and
+// SUPLA_ACTION_TRIGGER_FLAG_TEMPORARY_UNLOCK_ACTIVE is set. Requires
+// SUPLA_CHANNEL_FLAG_BUTTON_TEMPORARY_UNLOCK_SUPPORTED.
+#define SUPLA_BUTTON_MODE_LOCKED_TEMPORARY_UNLOCK_ALLOWED 6  // v. >= 29
+// One-shot command (not a mode, not allowed in weekly schedule): (re)starts
+// temporary unlock timer from the beginning. Rejected unless current mode is
+// SUPLA_BUTTON_MODE_LOCKED_TEMPORARY_UNLOCK_ALLOWED. Doesn't change mode
+// nor config. Duration is passed in DurationSec.
+#define SUPLA_BUTTON_MODE_CMD_TEMPORARY_UNLOCK 7  // v. >= 29
+#define SUPLA_BUTTON_TEMPORARY_UNLOCK_MAX_DURATION_SEC 64800
+// Temporary unlock duration (default, program and command) is limited to
+// 18 h = 64800 s. Greater values are invalid and rejected (not truncated).
+// Device restart or leaving SUPLA_BUTTON_MODE_LOCKED_TEMPORARY_UNLOCK_ALLOWED
+// cancels the timer.
 
 // Action Trigger Flags definitions (bit positions):
 #define SUPLA_ACTION_TRIGGER_FLAG_WEEKLY_SCHEDULE_ENABLED (1 << 0)
+// Temporary unlock timer is currently active, v. >= 29
+#define SUPLA_ACTION_TRIGGER_FLAG_TEMPORARY_UNLOCK_ACTIVE (1 << 1)
 
 typedef struct {
   unsigned char relatedChannelNumber;  // ChannelNumber + 1.
@@ -1043,6 +1247,12 @@ typedef struct {
   unsigned char DefaultIcon;
   unsigned char SubDeviceId;  // 0 - no subdevice, 1..255 - subdevice id
 } TDS_SuplaDeviceChannel_E;   // ver. >= 25
+
+typedef struct {
+  // server -> device; SERVER_STREAM delivery
+  _supla_int_t ChannelId;
+  TDS_SuplaDeviceChannel_E Channel;
+} TSD_SuplaRemoteChannelState;  // ver. >= 30
 
 typedef struct {
   // device -> server
@@ -1247,6 +1457,9 @@ typedef struct {
   union {
     unsigned _supla_int_t DurationMS;
     unsigned _supla_int_t DurationSec;  // ver. >= 21. Applies to HVAC
+                                        // ver. >= 29. Applies to AT with
+                                        // SUPLA_BUTTON_MODE_CMD_TEMPORARY_
+                                        // UNLOCK (see TAction_AT_Parameters)
   };
 
   char value[SUPLA_CHANNELVALUE_SIZE];
@@ -1261,6 +1474,8 @@ typedef struct {
   union {
     unsigned _supla_int_t DurationMS;
     unsigned _supla_int_t DurationSec;  // ver. >= 21. Applies to HVAC
+                                        // ver. >= 29. Applies to AT temporary
+                                        // unlock command
   };
   char value[SUPLA_CHANNELVALUE_SIZE];
 } TSD_SuplaChannelGroupNewValue;  // v. >= 13
@@ -1655,10 +1870,12 @@ typedef struct {
 #define ACTION_DISABLE 210
 #define ACTION_SEND 220
 #define ACTION_HVAC_SET_PARAMETERS 230
-#define ACTION_HVAC_SWITCH_TO_PROGRAM_MODE 231
-#define ACTION_HVAC_SWITCH_TO_MANUAL_MODE 232
+#define ACTION_SWITCH_TO_PROGRAM_MODE 231
+#define ACTION_SWITCH_TO_MANUAL_MODE 232
 #define ACTION_HVAC_SET_TEMPERATURES 233
 #define ACTION_HVAC_SET_TEMPERATURE 234
+#define ACTION_SET_AT_PARAMETERS 236
+#define ACTION_SET_RELAY_PARAMETERS 237
 #define ACTION_READ 1000
 #define ACTION_SET 2000
 #define ACTION_EXECUTE 3000
@@ -1698,6 +1915,20 @@ typedef struct {
       SetpointTemperatureCool;    // * 0.01 - Celcius degree used for coolingx
   unsigned _supla_int16_t Flags;  // SUPLA_HVAC_VALUE_FLAG_
 } TAction_HVAC_Parameters;
+
+typedef struct {
+  unsigned char Mode;  // SUPLA_BUTTON_MODE_
+  // v. >= 29, only for SUPLA_BUTTON_MODE_CMD_TEMPORARY_UNLOCK.
+  // 0 - use current effective duration (active weekly schedule program if
+  // nonzero, otherwise TChannelConfig_ActionTrigger). Max 64800.
+  unsigned _supla_int_t DurationSec;
+  char Reserved[11];
+} TAction_AT_Parameters;
+
+typedef struct {
+  unsigned char Mode;  // SUPLA_RELAY_MODE_
+  char Reserved[15];
+} TAction_Relay_Parameters;
 
 typedef struct {
   _supla_int_t ActionId;
@@ -3245,11 +3476,44 @@ typedef struct {
 
 typedef TChannelConfig_FacadeBlind TChannelConfig_VerticalBlind;
 
+// Sensor edge (logical 0/1 state change) which triggers AT temporary unlock.
+// Only real state changes are edges: first reading (after boot/reconnect) and
+// unknown/offline -> 0/1 transitions don't trigger.
+#define SUPLA_AT_SENSOR_EDGE_NONE 0     // automatic trigger disabled
+#define SUPLA_AT_SENSOR_EDGE_RISING 1   // 0 -> 1
+#define SUPLA_AT_SENSOR_EDGE_FALLING 2  // 1 -> 0
+#define SUPLA_AT_SENSOR_EDGE_BOTH 3     // 0 <-> 1
+
 typedef struct {
   unsigned _supla_int_t ActiveActions;
+  // Fields below: v. >= 29. Config size is always 16 B for v. >= 29
+  // (4 B for v. <= 28). Used only if channel Flag
+  // SUPLA_CHANNEL_FLAG_BUTTON_TEMPORARY_UNLOCK_SUPPORTED is set, otherwise
+  // zeroed and ignored.
+  // Default temporary unlock duration (0..64800). Used in manual mode and in
+  // weekly schedule programs with ButtonTemporaryUnlockDurationS == 0.
+  unsigned _supla_int_t TemporaryUnlockDurationSec;
+  // SUPLA_AT_SENSOR_EDGE_. NONE disables only automatic trigger, not
+  // SUPLA_BUTTON_MODE_CMD_TEMPORARY_UNLOCK. Edge triggers unlock only when
+  // timer is not active (it doesn't restart nor extend the timer).
+  unsigned char TemporaryUnlockSensorEdge;
+  // Any channel with binary state
+  union {
+    _supla_int_t TemporaryUnlockSensorChannelId;
+    struct {
+      unsigned char TemporaryUnlockSensorIsSet;  // 0 - no; 1 - yes
+      unsigned char TemporaryUnlockSensorChannelNo;
+    };
+  };
+  unsigned char Reserved[3];
 } TChannelConfig_ActionTrigger;  // v. >= 16
 
 // Weekly schedule definition for HVAC, Relay, AT channels
+#define SUPLA_WEEKLY_SCHEDULE_PROGRAM_MODE_TYPE_NOT_SUPPORTED 0
+#define SUPLA_WEEKLY_SCHEDULE_PROGRAM_MODE_TYPE_HVAC 1
+#define SUPLA_WEEKLY_SCHEDULE_PROGRAM_MODE_TYPE_RELAY 2
+#define SUPLA_WEEKLY_SCHEDULE_PROGRAM_MODE_TYPE_BUTTON 3
+
 typedef struct {
   unsigned char Mode;  // for HVAC: SUPLA_HVAC_MODE_
                        // for AT: SUPLA_BUTTON_MODE_
@@ -3260,6 +3524,11 @@ typedef struct {
     // Relay: duration of the state selected by START_ON/START_OFF, in seconds.
     // Zero in both duration fields preserves the untimed program behavior.
     unsigned _supla_int16_t RelayModeDurationS;
+    // AT, Mode == SUPLA_BUTTON_MODE_LOCKED_TEMPORARY_UNLOCK_ALLOWED: unlock
+    // duration in seconds (max 64800). 0 - use
+    // TChannelConfig_ActionTrigger.TemporaryUnlockDurationSec.
+    // Value2 is not used for AT (0).
+    unsigned _supla_int16_t ButtonTemporaryUnlockDurationS;
   };
   union {
     _supla_int16_t SetpointTemperatureCool;  // * 0.01 - used for cooling
@@ -4070,6 +4339,15 @@ void PROTO_ICACHE_FLASH sproto_set_null_terminated_string(
 void PROTO_ICACHE_FLASH sproto__set_null_terminated_string(
     const char *src, char *dest, unsigned _supla_int16_t *dest_size,
     unsigned int max_size);
+
+char PROTO_ICACHE_FLASH supla_weekly_schedule_is_relay_function(
+    _supla_int_t func);
+char PROTO_ICACHE_FLASH supla_weekly_schedule_is_function_supported(
+    _supla_int_t func);
+unsigned char PROTO_ICACHE_FLASH
+supla_weekly_schedule_get_program_mode_type(_supla_int_t func);
+char PROTO_ICACHE_FLASH supla_action_mode_from_text(
+    _supla_int_t action_id, const char *name, unsigned char *mode);
 
 #ifdef __cplusplus
 }
